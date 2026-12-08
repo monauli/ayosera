@@ -5,6 +5,8 @@ import { cellValue } from "@/lib/xlsx-cell";
 import { parseRacketAddonRows } from "@/lib/ayo-racket-addon-import";
 import { saveRacketAddonImport } from "@/lib/ayo-racket-addon-store";
 import { NO_CACHE_HEADERS } from "@/lib/no-cache";
+import { currentStoreId } from "@/lib/olsera-store-id";
+import { assertOmzetPeriodNotLocked, OmzetPeriodLockError } from "@/lib/reconciliation-omzet-period-lock";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -40,6 +42,11 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Tidak ada baris booking yang bisa diimpor." }, { status: 400, headers: NO_CACHE_HEADERS });
     }
 
+    const storeId = currentStoreId();
+    for (const period of parsed.periods) {
+      await assertOmzetPeriodNotLocked(storeId, period);
+    }
+
     await saveRacketAddonImport({ rows: parsed.rows, sourceFileName: file.name, importedBy: user.email });
     return NextResponse.json({
       data: {
@@ -52,6 +59,9 @@ export async function POST(request: Request) {
     }, { status: 201, headers: NO_CACHE_HEADERS });
   } catch (error) {
     if (error instanceof Response) return error;
+    if (error instanceof OmzetPeriodLockError) {
+      return NextResponse.json({ error: error.message }, { status: 423, headers: NO_CACHE_HEADERS });
+    }
     const reason = error instanceof Error ? error.message : String(error);
     return NextResponse.json({ error: `Import add-on gagal: ${reason}` }, { status: 500, headers: NO_CACHE_HEADERS });
   }

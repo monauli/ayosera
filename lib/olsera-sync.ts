@@ -6,7 +6,7 @@
 // Sepenuhnya terpisah dari sync AYO (lib/booking-sync.ts / lib/production-sync.ts).
 
 import { collections, withMongo, type OlseraOrderItemDocument, type OlseraSyncLogDocument } from "@/lib/mongodb";
-import { getAccessToken } from "@/lib/olsera";
+import { clearOlseraTokenCache, getAccessToken } from "@/lib/olsera";
 import {
   evaluateDayCompleteness,
   extractOrderTotal,
@@ -118,6 +118,8 @@ function* eachDay(startDate: string, endDate: string) {
   for (let date = startDate; date <= endDate; date = addDays(date, 1)) yield date;
 }
 
+const OLSERA_SYNC_FETCH_TIMEOUT_MS = 20_000;
+
 async function getJson(
   token: string,
   pathName: string,
@@ -127,16 +129,30 @@ async function getJson(
   const url = new URL(BASE_URL + pathName);
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
 
+  let activeToken = token;
+  let retriedAuth = false;
+
   // Retry dengan backoff saat Olsera menjawab 429/5xx. 429 (rate limit) diberi
   // budget retry lebih longgar (6 attempt) daripada 5xx (4 attempt) karena 429
   // pasti pulih bila menunggu cukup lama; hormati header Retry-After bila ada.
   for (let attempt = 1; ; attempt++) {
     const response = await fetch(url.toString(), {
-      headers: { Accept: "application/json", Authorization: `Bearer ${token}` },
+      headers: { Accept: "application/json", Authorization: `Bearer ${activeToken}` },
       cache: "no-store",
+      signal: AbortSignal.timeout(OLSERA_SYNC_FETCH_TIMEOUT_MS),
     });
     // 404 pada endpoint order Olsera berarti "tidak ada data", bukan error.
     if (response.status === 404 && allow404) return null;
+    // 401: buang cache token lama dan minta token Open API baru satu kali.
+    if (response.status === 401 && !retriedAuth) {
+      retriedAuth = true;
+      clearOlseraTokenCache?.();
+      const refreshed = await getAccessToken();
+      if ("token" in refreshed && refreshed.token) {
+        activeToken = refreshed.token;
+        continue;
+      }
+    }
     const isRateLimited = response.status === 429;
     const maxAttempts = isRateLimited ? 6 : 4;
     if ((isRateLimited || response.status >= 500) && attempt < maxAttempts) {

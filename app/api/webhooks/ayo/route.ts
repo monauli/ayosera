@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 import {
   extractBookingItems,
@@ -26,6 +27,31 @@ const BODY_PREVIEW_LIMIT = 6000;
 const WEBHOOK_RATE_LIMIT = 60;
 const WEBHOOK_RATE_WINDOW_SECONDS = 60;
 const MAX_BODY_BYTES = 256_000;
+
+type WebhookSignatureCheck = {
+  status: "verified" | "invalid" | "missing" | "unconfigured";
+  reject: boolean;
+};
+
+function verifyAyoWebhookSignature(rawBody: string, headers: Headers): WebhookSignatureCheck {
+  const secret = (process.env.AYO_WEBHOOK_SECRET || "").trim();
+  const strict = process.env.AYO_WEBHOOK_VERIFY_SIGNATURE === "true";
+  if (!secret || secret === "replace-with-webhook-secret") {
+    return { status: "unconfigured", reject: strict };
+  }
+  const providedRaw = (headers.get("x-ayo-signature") || headers.get("x-webhook-signature") || "").trim();
+  if (!providedRaw) {
+    return { status: "missing", reject: strict };
+  }
+  const providedHex = providedRaw.replace(/^sha256=/i, "").toLowerCase();
+  const expectedHex = createHmac("sha256", secret).update(rawBody, "utf8").digest("hex").toLowerCase();
+  const providedBuf = Buffer.from(providedHex, "utf8");
+  const expectedBuf = Buffer.from(expectedHex, "utf8");
+  if (providedBuf.length === expectedBuf.length && timingSafeEqual(providedBuf, expectedBuf)) {
+    return { status: "verified", reject: false };
+  }
+  return { status: "invalid", reject: true };
+}
 
 const ROUTE_PATH = "/api/webhooks/ayo";
 
@@ -85,6 +111,25 @@ export async function POST(request: Request) {
       { status: 413, headers: NO_CACHE_HEADERS },
     );
   }
+
+  const signatureCheck = verifyAyoWebhookSignature(rawBody, request.headers);
+  if (signatureCheck.reject) {
+    await saveWebhookLog({
+      receivedAt: startedAt,
+      method: request.method,
+      ok: false,
+      status: "invalid",
+      ids: {},
+      itemCount: 0,
+      message: `Tanda tangan webhook ditolak (${signatureCheck.status})`,
+      bodyPreview: "",
+    });
+    return NextResponse.json(
+      { ok: false, received: false, error: "Invalid webhook signature" },
+      { status: 401, headers: NO_CACHE_HEADERS },
+    );
+  }
+
   const payload = parseJsonBody(rawBody);
 
   // Log utama supaya mudah dicari di console/Vercel logs.

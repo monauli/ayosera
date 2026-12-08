@@ -10,6 +10,11 @@ const DARK_GRAY = "FF8F8F8F";
 const WHITE = "FFFFFFFF";
 const BLACK = "FF000000";
 
+function roundIdr(value: number): number {
+  const rounded = Math.round(Number.isFinite(value) ? value : 0);
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
 function fill(argb: string): ExcelJS.FillPattern {
   return { type: "pattern", pattern: "solid", fgColor: { argb } };
 }
@@ -129,15 +134,26 @@ function buildDailySalesSheet(
     return dateDiff || a[0].orderNo.localeCompare(b[0].orderNo);
   });
 
-  const totalAmount = orders.reduce((sum, rows) => sum + rows.reduce((x, row) => x + row.amount, 0), 0);
-  const totalCost = orders.reduce((sum, rows) => sum + rows.reduce((x, row) => x + row.costAmount, 0), 0);
-  const totalDiscount = orders.reduce((sum, rows) => sum + rows.reduce((x, row) => x + row.discount, 0), 0);
-  const totalProfit = totalAmount - totalCost;
-  // Add-on: informasi saja, TIDAK ikut dijumlahkan ke totalAmount/totalProfit
-  // di atas — amount sudah menyertakannya. Total add-on dihitung terpisah.
-  // addonPrice tersimpan per unit (lihat lib/mongodb.ts) — kontribusi add-on
-  // satu baris = addonPrice × qty.
-  const totalAddon = orders.reduce((sum, rows) => sum + rows.reduce((x, row) => x + (row.addonPrice ?? 0) * row.qty, 0), 0);
+  const orderSummaries = orders.map((rows) => {
+    // Bulatkan tiap item sebelum dijumlahkan per pesanan agar total Modal Produk & Laba
+    // identik 1:1 dengan Export Kategori Penjualan (tanpa selisih Rp 1 untuk order multi-item).
+    const amount = rows.reduce((sum, item) => sum + roundIdr(item.amount), 0);
+    const cost = rows.reduce((sum, item) => sum + roundIdr(item.costAmount), 0);
+    const discount = rows.reduce((sum, item) => sum + roundIdr(item.discount), 0);
+    const qty = rows.reduce((sum, item) => sum + item.qty, 0);
+    // Add-on satu order = jumlah addonPrice × qty seluruh item order itu
+    // (addonPrice per unit, lib/mongodb.ts). Informasi saja — TIDAK dijumlahkan
+    // ke `amount`, karena amount sudah menyertakannya.
+    const addon = rows.reduce((sum, item) => sum + roundIdr((item.addonPrice ?? 0) * item.qty), 0);
+    const profit = amount - cost;
+    return { rows, first: rows[0], amount, cost, discount, qty, addon, profit };
+  });
+
+  const totalAmount = orderSummaries.reduce((sum, order) => sum + order.amount, 0);
+  const totalCost = orderSummaries.reduce((sum, order) => sum + order.cost, 0);
+  const totalDiscount = orderSummaries.reduce((sum, order) => sum + order.discount, 0);
+  const totalProfit = orderSummaries.reduce((sum, order) => sum + order.profit, 0);
+  const totalAddon = orderSummaries.reduce((sum, order) => sum + order.addon, 0);
 
   const ws = wb.addWorksheet(sheetName, {
     pageSetup: {
@@ -232,17 +248,8 @@ function buildDailySalesSheet(
   ws.getRow(4).height = 25.5;
 
   const firstDataRow = 5;
-  orders.forEach((rows, index) => {
+  orderSummaries.forEach(({ first, amount, cost, discount, qty, addon, profit }, index) => {
     const rowNumber = firstDataRow + index;
-    const first = rows[0];
-    const amount = rows.reduce((sum, item) => sum + item.amount, 0);
-    const cost = rows.reduce((sum, item) => sum + item.costAmount, 0);
-    const discount = rows.reduce((sum, item) => sum + item.discount, 0);
-    const qty = rows.reduce((sum, item) => sum + item.qty, 0);
-    // Add-on satu order = jumlah addonPrice × qty seluruh item order itu
-    // (addonPrice per unit, lib/mongodb.ts). Informasi saja — TIDAK dijumlahkan
-    // ke `amount`, karena amount sudah menyertakannya.
-    const addon = rows.reduce((sum, item) => sum + (item.addonPrice ?? 0) * item.qty, 0);
     const date = dateValue(first.orderDate, input.start);
 
     ws.mergeCells(`B${rowNumber}:C${rowNumber}`);
@@ -262,7 +269,7 @@ function buildDailySalesSheet(
       K: addon,
       L: 0,
       M: cost,
-      O: { formula: `I${rowNumber}-M${rowNumber}`, result: amount - cost },
+      O: { formula: `I${rowNumber}-M${rowNumber}`, result: profit },
       P: 0,
       Q: 0,
       S: discount,

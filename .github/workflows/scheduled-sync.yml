@@ -1,0 +1,87 @@
+name: Scheduled Sync & Token Auto-Renewal
+
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "Job yang ingin dijalankan manual"
+        required: false
+        default: "token-refresh"
+        type: choice
+        options:
+          - token-refresh
+          - ayo-sync
+          - olsera-sales
+          - olsera-inventory
+          - olsera-financial
+          - olsera-revenue-recheck
+          - integration-audit
+  schedule:
+    # 07:00 WIB (00:00 UTC) tiap hari: cek & perpanjang token Olsera otomatis + cek kesehatan 5 jalur
+    - cron: "0 0 * * *"
+    # 00:05 WIB (17:05 UTC) tiap hari: sync inventori Olsera + pre-warm snapshot bulanan (timeout 5 menit)
+    - cron: "5 17 * * *"
+    # Minggu 02:00 WIB (Sabtu 19:00 UTC): audit integritas data mingguan
+    - cron: "0 19 * * 6"
+
+jobs:
+  run-scheduled-job:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      APP_URL: ${{ secrets.AYOSERA_APP_URL }}
+      CRON_SECRET: ${{ secrets.CRON_SECRET }}
+    steps:
+      - name: Check secrets configured
+        id: check
+        run: |
+          if [ -z "$APP_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "AYOSERA_APP_URL atau CRON_SECRET belum diset di GitHub Secrets — dilewati aman."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Execute scheduled endpoint
+        if: steps.check.outputs.configured == 'true'
+        run: |
+          set -euo pipefail
+          BASE="${APP_URL%/}"
+          METHOD="POST"
+          TARGET=""
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            case "${{ inputs.job }}" in
+              token-refresh) METHOD="GET"; TARGET="/api/cron/olsera/token-refresh" ;;
+              ayo-sync) METHOD="GET"; TARGET="/api/cron/sync" ;;
+              olsera-sales) METHOD="POST"; TARGET="/api/cron/olsera/sales" ;;
+              olsera-inventory) METHOD="POST"; TARGET="/api/cron/olsera/inventory" ;;
+              olsera-financial) METHOD="POST"; TARGET="/api/cron/olsera/financial" ;;
+              olsera-revenue-recheck) METHOD="POST"; TARGET="/api/cron/olsera/financial/revenue-recheck" ;;
+              integration-audit) METHOD="POST"; TARGET="/api/cron/integration-audit" ;;
+            esac
+          else
+            case "${{ github.event.schedule }}" in
+              "0 0 * * *") METHOD="GET"; TARGET="/api/cron/olsera/token-refresh" ;;
+              "5 17 * * *") METHOD="POST"; TARGET="/api/cron/olsera/inventory" ;;
+              "0 19 * * 6") METHOD="POST"; TARGET="/api/cron/integration-audit" ;;
+            esac
+          fi
+
+          if [ -z "$TARGET" ]; then
+            echo "Tidak ada target yang cocok."
+            exit 0
+          fi
+
+          echo "Calling $METHOD $BASE$TARGET"
+          HTTP_CODE=$(curl -sS -o response.json -w "%{http_code}" --max-time 300 \
+            -X "$METHOD" \
+            -H "Authorization: Bearer $CRON_SECRET" \
+            "$BASE$TARGET")
+          echo "HTTP $HTTP_CODE"
+          cat response.json
+          echo ""
+          if [ "$HTTP_CODE" -ge 400 ]; then
+            echo "Scheduled job failed with HTTP $HTTP_CODE"
+            exit 1
+          fi

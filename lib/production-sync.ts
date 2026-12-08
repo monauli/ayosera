@@ -111,10 +111,22 @@ export async function syncProductionListBookings(options: ProductionListBookings
     days,
   };
 
+  const failedMessages = days
+    .filter((day) => day.error > 0 && day.error_message)
+    .map((day) => `${day.date}: ${day.error_message}`);
+  const allDaysFailed = totals.error > 0 && totals.total_days_synced === 0;
+
+  const errorMessage = failedMessages.length
+    ? failedMessages.slice(0, 3).join("; ")
+    : allDaysFailed
+      ? result.message || "Seluruh hari sinkronisasi AYO gagal."
+      : undefined;
+
   await writeMongoSyncLog({
     type: options.type || "manual",
-    status: totals.error ? "partial" : "success",
+    status: allDaysFailed ? "failed" : totals.error ? "partial" : "success",
     message: result.message,
+    errorMessage,
     recordsProcessed: result.recordsProcessed,
     startedAt,
     inserted: result.inserted,

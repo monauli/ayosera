@@ -17,6 +17,8 @@ import { withCanonicalPaymentAmounts } from "@/lib/omzet-export";
 import { aggregateBookingPayments, withBookingPaymentTotals } from "@/lib/booking-payment-aggregate";
 import { loadRacketAddonAmounts, withImportedRacketAddonAmounts } from "@/lib/ayo-racket-addon-store";
 import { classifyTokenHealth } from "@/lib/private-integration-monitor";
+import { getActiveOlseraFinancialToken } from "@/lib/olsera-financial-token";
+import { getAyoPaymentEventsHealth, getOlseraFinancialHealth } from "@/lib/connection-health";
 
 /**
  * Analisis rule revenue dilakukan SEKALI per booking lalu dipakai ulang.
@@ -244,24 +246,50 @@ export async function GET(request: Request) {
           .filter((name): name is string => Boolean(name))
           .sort((a, b) => a.localeCompare(b))
           .map((name) => ({ label: name, value: name })),
-        tokenWarning: (() => {
-          const health = classifyTokenHealth("olsera-bearer", process.env.OLSERA_INTERNAL_TOKEN);
-          if (health.status !== "AKAN_KEDALUWARSA" && health.status !== "KEDALUWARSA" && health.status !== "UNAUTHORIZED") {
-            return null;
+        tokenWarning: await (async () => {
+          const [activeOlsera, finHealth, ayoPayHealth] = await Promise.all([
+            getActiveOlseraFinancialToken({ allowAutoRenew: false }).catch(() => null),
+            getOlseraFinancialHealth().catch(() => null),
+            getAyoPaymentEventsHealth().catch(() => null),
+          ]);
+          const finAttemptAt = finHealth?.lastAttemptAt ? new Date(finHealth.lastAttemptAt).getTime() : 0;
+          const renewedAfterFailure = Boolean(activeOlsera?.renewedAt && activeOlsera.renewedAt.getTime() > finAttemptAt);
+          const olseraLastError =
+            !renewedAfterFailure && finHealth?.status === "BERMASALAH" && finHealth.issue === "AKSES_API_BERMASALAH"
+              ? (finHealth.lastError ?? "401 Unauthorized")
+              : null;
+          const health = classifyTokenHealth(
+            "olsera-bearer",
+            activeOlsera?.token ?? process.env.OLSERA_INTERNAL_TOKEN,
+            new Date(),
+            finHealth?.lastSuccessfulSyncAt ? new Date(finHealth.lastSuccessfulSyncAt) : null,
+            olseraLastError,
+          );
+          if (health.status === "AKAN_KEDALUWARSA" || health.status === "KEDALUWARSA" || health.status === "UNAUTHORIZED") {
+            const expDateStr = health.expiresAt ? health.expiresAt.slice(0, 10) : "";
+            return {
+              hasWarning: true,
+              status: health.status,
+              remainingDays: health.remainingDays,
+              expiresAt: health.expiresAt,
+              message:
+                health.status === "KEDALUWARSA"
+                  ? `Akses Laporan Keuangan Olsera telah berakhir (${expDateStr}). Segera perbarui agar penarikan data keuangan tidak terhenti.`
+                  : health.status === "UNAUTHORIZED"
+                  ? "Akses Laporan Keuangan Olsera ditolak (Unauthorized). Segera perbarui akses Olsera."
+                  : `Akses Laporan Keuangan Olsera akan berakhir dalam ${health.remainingDays} hari (${expDateStr}). Segera perbarui sebelum masa aktif habis.`,
+            };
           }
-          const expDateStr = health.expiresAt ? health.expiresAt.slice(0, 10) : "";
-          return {
-            hasWarning: true,
-            status: health.status,
-            remainingDays: health.remainingDays,
-            expiresAt: health.expiresAt,
-            message:
-              health.status === "KEDALUWARSA"
-                ? `Token Olsera Laporan Keuangan telah kedaluwarsa (${expDateStr}). Segera perbarui di Vercel agar sinkronisasi tidak terhenti.`
-                : health.status === "UNAUTHORIZED"
-                ? "Token Olsera ditolak (Unauthorized). Mohon perbarui token di Vercel."
-                : `Token Olsera Laporan Keuangan akan kedaluwarsa dalam ${health.remainingDays} hari (${expDateStr}). Segera perbarui di Vercel sebelum expired.`,
-          };
+          if (ayoPayHealth?.status === "BERMASALAH" && ayoPayHealth.issue === "AKSES_API_BERMASALAH") {
+            return {
+              hasWarning: true,
+              status: "UNAUTHORIZED" as const,
+              remainingDays: null,
+              expiresAt: null,
+              message: "Akses pembayaran AYO Mobile ditolak (Unauthorized). Segera perbarui akses AYO Mobile agar data pembayaran tetap masuk.",
+            };
+          }
+          return null;
         })(),
         _meta: { processed: filteredBookings.length },
       };

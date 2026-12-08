@@ -45,8 +45,24 @@ export function classifyTokenHealth(source: TokenHealth["source"], token: string
   return { source, label, status, expiresAt: expiry.toISOString(), remainingDays, checkedAt: now.toISOString(), lastSuccessfulUse: lastSuccessfulUse?.toISOString() ?? null, lastError: null, lastValidSource: "JWT expiry" };
 }
 
-export function integrationTokenHealth(now = new Date()): TokenHealth[] {
-  return [classifyTokenHealth("ayo-mobile", process.env.AYO_MOBILE_TOKEN, now), classifyTokenHealth("olsera-bearer", process.env.OLSERA_INTERNAL_TOKEN, now)];
+export function integrationTokenHealth(
+  now = new Date(),
+  overrides?: {
+    olseraToken?: string;
+    olseraLastSuccess?: Date | null;
+    olseraLastError?: string | null;
+  },
+): TokenHealth[] {
+  return [
+    classifyTokenHealth("ayo-mobile", process.env.AYO_MOBILE_TOKEN, now),
+    classifyTokenHealth(
+      "olsera-bearer",
+      overrides?.olseraToken ?? process.env.OLSERA_INTERNAL_TOKEN,
+      now,
+      overrides?.olseraLastSuccess ?? null,
+      overrides?.olseraLastError ?? null,
+    ),
+  ];
 }
 
 // --- Status AYO Mobile Token (dedicated) ---------------------------------

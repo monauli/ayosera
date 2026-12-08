@@ -1,20 +1,19 @@
 # Project Memory: AYOSERA
 
-## Architecture & Integration Principles
-- Next.js 15, Node 22, TypeScript, MongoDB Atlas.
-- API AYO: Booking list & payment events auto-synced via scheduled cron.
-- API Olsera: Open API (app_id/secret) for sales & inventory; internal dashboard API for financial (JWT Bearer token `OLSERA_INTERNAL_TOKEN`, 30-day expiry).
-- Single Source of Truth: AYOSERA mirrors AYO & Olsera as-is. Never patch manual Excel client adjustments into database.
+## Architecture & Integration
+- Next.js 15, Node >=22, TypeScript, MongoDB Atlas.
+- AYO API: bookings & payment events auto-synced via cron.
+- Olsera API: Open API (`app_id`/`secret`) for sales/inventory; internal API (`permissions-api-dash.olsera.co.id`) for financial via Laravel Passport OAuth2 JWT (30-day TTL).
+- Single Source of Truth: mirror AYO & Olsera as-is; never patch manual Excel client adjustments into DB.
 
-## Automated Backlog & Self-Healing Sync
-- AYO Backlog Sync: Every cron run re-pulls rotating 6-day slice from 1st of previous month to H-2 (handles delayed payments & price revisions, e.g. Langi 23 Oct 99k).
-- Olsera Backlog Audit: Every sales cron run audits 3 older dates from backlog window (re-pulls if mismatch).
-- Racket Add-on: Excluded from Dashboard court performance revenue, only included in Excel export.
+## Sync, Locks & Excel Exports
+- Olsera locks split: `"olsera-sync"` (Open API `sales`/`inventory`, incl. `/api/cron/olsera-sync`) vs `"olsera-sync-financial"` (Financial).
+- Sales Excel (`olsera-category-export.ts`, `olsera-item-export.ts`, `olsera-export.ts`) round per-item Rupiah via `roundIdr()` so rows, multi-item orders, and `SUM` match Rp 0 without mutating DB.
+- Monthly exports (`omset-kategori-export.ts`, `olsera-labers-export.ts`, `omzet-export.ts`, `olsera-inventory-monthly-core.ts`) enforce `YYYY-MM-DD` + target `YYYY-MM` (`monthDayIndex`, `standardRacketOverlapCorrectionsForMonth`) so `2026-09-27` (-Rp30k) never leaks into day 27 of other months.
+- Period locks guard manual sync, financial cron/step, addon import, month-boundary daily crons, and 7-day AYO payment overlap.
+- All 6 cron routes return HTTP 503/502 on failure; `lib/connection-health.ts` detects dead schedules (`SINKRONISASI_MACET`: >48h daily, >7d financial) and `AUTH`/`connection-expired`.
 
-## Token Expiry & Early Warning
-- Dashboard displays early-warning banner when `OLSERA_INTERNAL_TOKEN` expires in <= 7 days (`AKAN_KEDALUWARSA`) or has expired (`KEDALUWARSA`).
-- To renew: user copies token from Olsera dashboard v2 network tab (gainloss request Authorization header) -> updates Vercel env -> redeploys. Local `.env.local` can sync via `npx vercel env pull`.
-
-## Reconciliation & Closing Workflow
-- Omzet reconciliation matches AYO bookings/payment events against Olsera accounts 40001 (Court Fees) and 40004 (Pickleball).
-- When nominal matches Rp0 but status shows PERLU_DICEK, it means the period is waiting for the accounting team's closing journal (`CL...`) in Olsera before it can be locked.
+## Olsera Token Auto-Renewal & Security
+- `/oauth/token` at `permissions-api-dash.olsera.co.id` (no CAPTCHA/OTP) supports `refresh_token`/`password`. `lib/olsera-financial-token.ts` stores AES-256-GCM tokens in `olsera_internal_credentials`, falls back to `OLSERA_INTERNAL_TOKEN`, auto-renews at `<=5`d or on 401 (`preferDb: true`).
+- Supervisor API: `/api/olsera/financial/token`; cron: `/api/cron/olsera/token-refresh` + `scheduled-sync.yml` + `lib/alert-notifier.ts`.
+- Auth signup/signin blocked (403, decoded/normalized); `/api/users` & AYO backfill require `requireSupervisor()`; 0 critical `npm audit`; 87 unit suites.

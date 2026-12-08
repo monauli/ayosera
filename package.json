@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "engines": {
-    "node": "22.x"
+    "node": ">=22.0.0"
   },
   "overrides": {
     "next": {
@@ -43,6 +43,7 @@
     "test:ayo-payment-events": "tsx --conditions=react-server --test lib/ayo-payment-events.test.ts lib/ayo-payment-events-engine.test.ts lib/ayo-payment-events-auto-sync.test.ts lib/dashboard-payment-metrics.test.ts lib/booking-payment-aggregate.test.ts",
     "test:mongodb-indexes": "node --no-warnings --experimental-strip-types --test lib/mongodb-indexes.test.ts",
     "test:ayo-payment-events-backfill": "tsx --conditions=react-server --test lib/ayo-payment-events-backfill.test.ts lib/ayo-payment-events-backfill-route.test.ts lib/ayo-payment-event-staging.test.ts",
+    "test:ayo-payment-events-backfill-core": "tsx --conditions=react-server --test lib/ayo-payment-events-backfill.test.ts lib/ayo-payment-events-backfill-route.test.ts",
     "test:booking-payment-aggregate": "tsx --conditions=react-server --test lib/booking-payment-aggregate.test.ts",
     "test:booking-payment-detail-ui": "node --no-warnings --experimental-strip-types --test lib/booking-payment-detail-ui.test.ts",
     "test:booking-mapper": "node --no-warnings --experimental-strip-types --test lib/booking-mapper.test.ts",
@@ -128,7 +129,10 @@
     "test:mapping-excel-parser": "node --no-warnings --experimental-strip-types --test lib/mapping-excel-parser.test.ts",
     "test:mapping-compare": "node --no-warnings --experimental-strip-types --test lib/mapping-compare.test.ts",
     "test:ayo-racket-addon": "node --no-warnings --experimental-strip-types --test lib/ayo-racket-addon-import.test.ts",
-    "test:backlog-sync": "node --no-warnings --experimental-strip-types --test lib/backlog-sync.test.ts"
+    "test:backlog-sync": "node --no-warnings --experimental-strip-types --test lib/backlog-sync.test.ts",
+    "test:olsera-financial-token": "tsx --conditions=react-server --test lib/olsera-financial-token.test.ts",
+    "test:workflow-hardening": "tsx --conditions=react-server --test lib/workflow-hardening-regression.test.ts",
+    "test:security-and-inventory-guards": "tsx --conditions=react-server --experimental-test-module-mocks --test lib/attachment-url-safety.test.ts lib/february-historical-migration.test.ts lib/february-historical-source.test.ts lib/inventory-ba-finalize-guard.test.ts lib/inventory-ba-parser.test.ts lib/inventory-ba-table-parser.test.ts lib/inventory-historical-reconciliation.test.ts lib/inventory-monthly-period-lock.test.ts lib/inventory-page-lock-button.test.ts lib/odea-rose-february-correction.test.ts lib/olsera-historical-inventory-import.test.ts lib/olsera-validation-removal-ui.test.ts lib/pdfjs-browser-compat.test.ts lib/reconciliation-inventory-rebuild-ui.test.ts lib/targeted-inventory-correction.test.ts lib/yonex-february-ui.test.ts"
   },
   "keywords": [],
   "author": "",
@@ -246,6 +250,19 @@
     "test:mapping-excel-parser",
     "test:mapping-compare",
     "test:ayo-racket-addon",
-    "test:backlog-sync"
+    "test:backlog-sync",
+    "test:inventory-history-preview",
+    "test:gap-recovery",
+    "test:app-modules",
+    "test:cron-olsera-revenue-recheck",
+    "test:olsera-february-exports",
+    "test:olsera-sales-corrections",
+    "test:olsera-sync-incremental",
+    "test:olsera-financial-token",
+    "test:workflow-hardening",
+    "test:security-and-inventory-guards",
+    "test:ayo-payment-events",
+    "test:ayo-payment-events-backfill-core",
+    "test:mongodb-indexes"
   ]
 }

@@ -85,15 +85,27 @@ function failureMessage(codes: string[], permanent: boolean): string { const sho
 export function safeRecord(value: unknown): Record<string, unknown> { return value && typeof value === "object" ? value as Record<string, unknown> : {}; }
 export function periodParts(period: string) { return { year: Number(period.slice(0, 4)), month: Number(period.slice(5)) }; }
 /** Diekspor supaya lib/cron-olsera-revenue-recheck.ts bisa memakai aturan validasi laporan bulanan yang SAMA PERSIS saat me-refresh 4 laporan di akhir ronde re-check — jangan re-implementasi aturan ini di tempat lain. */
-export function validateMonthlyReportPayload(type: string, normalized: any): { validated: boolean; note: string | null } {
+export function validateMonthlyReportPayload(type: string, normalized: any, expectedAccountCount?: number): { validated: boolean; note: string | null } {
   const subtotalDiagnostics = collectSubtotalDiagnostics(normalized);
   const subtotalNote = subtotalDiagnostics.length ? `Subtotal sumber tidak cocok dengan detail: ${subtotalDiagnostics.slice(0, 3).join("; ")}` : null;
   let base: { validated: boolean; note: string | null };
   if (type === "balance-sheet") base = { validated: normalized.totals.balanced === true, note: normalized.totals.balanced ? null : "Neraca tidak balance." };
   else if (type === "profit-loss") base = { validated: normalized.totals.grossProfitValid && normalized.totals.netProfitValid, note: normalized.totals.grossProfitValid && normalized.totals.netProfitValid ? null : "Formula laba rugi tidak valid." };
   else if (type === "cash-flow") base = { validated: normalized.totals.activityTotalValid && normalized.totals.endingCashValid, note: normalized.totals.activityTotalValid && normalized.totals.endingCashValid ? null : "Formula arus kas tidak valid." };
-  else base = { validated: normalized.length === 85, note: normalized.length === 85 ? null : `Jumlah akun ${normalized.length}, diharapkan 85.` };
+  else {
+    const targetCount = typeof expectedAccountCount === "number" && expectedAccountCount > 0 ? expectedAccountCount : null;
+    const valid = targetCount ? normalized.length === targetCount : normalized.length > 0;
+    base = { validated: valid, note: valid ? null : targetCount ? `Jumlah akun ${normalized.length}, diharapkan ${targetCount}.` : "Ringkasan buku besar kosong." };
+  }
   return { validated: base.validated && subtotalDiagnostics.length === 0, note: [base.note, subtotalNote].filter(Boolean).join(" ") || null };
+}
+
+function isConnectionExpiredError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const safe = (error as { safe?: { status?: unknown } }).safe;
+  if (safe && safe.status === "connection-expired") return true;
+  const message = error instanceof Error ? error.message : "";
+  return /\b401\b|unauthorized|kedaluwarsa/i.test(message);
 }
 
 /**
@@ -102,7 +114,7 @@ export function validateMonthlyReportPayload(type: string, normalized: any): { v
  * withMongo()/singleton production. Bila kosong, perilaku production
  * (routes app/api/olsera/financial/sync/*) tidak berubah sama sekali.
  */
-export async function startFinancialSync(year: unknown, month: unknown, context?: FinancialCollections) { const period = validatePeriod(String(year), String(month)); const { year: y, month: m } = periodParts(period); const pages = await getAccounts(y, m); const accounts = deduplicateFinancialAccounts(normalizeAccounts(pages[0]), normalizeAccounts(pages[1])); const codes = accounts.map((row: any) => String(row.account_code ?? row.account_no ?? row.code ?? "")).filter(Boolean); await upsertAccounts(accounts, context); return createFinancialSyncRun(period, codes, context); }
+export async function startFinancialSync(year: unknown, month: unknown, context?: FinancialCollections) { const period = validatePeriod(String(year), String(month)); const { year: y, month: m } = periodParts(period); const pages = await getAccounts(y, m); const accounts = deduplicateFinancialAccounts(...pages.map((page) => normalizeAccounts(page))); const codes = accounts.map((row: any) => String(row.account_code ?? row.account_no ?? row.code ?? "")).filter(Boolean); await upsertAccounts(accounts, context); return createFinancialSyncRun(period, codes, context); }
 /**
  * `deadlineAt` (timestamp ms, opsional): dibagi dengan runOlseraFinancialCron
  * (SATU konsep deadline, lihat FINANCIAL_INVOCATION_TIME_BUDGET_MS di atas) —
@@ -112,7 +124,7 @@ export async function startFinancialSync(year: unknown, month: unknown, context?
  * `now` hanya untuk testability (default `Date.now`) — tidak pernah dipakai
  * oleh pemanggil production.
  */
-export async function stepFinancialSync(runId: string, context?: FinancialCollections, deadlineAt?: number, now: () => number = Date.now) { const run = await getFinancialSyncRun(runId, context); if (!run) throw new Error("Sync run tidak ditemukan."); if (run.status === "success" || run.finalized === true) return run; const invocationId = randomUUID(); if (run.phase === "monthly-reports") { const [balanceRaw, profitRaw, cashRaw, ledgerRaw] = await Promise.all([getBalanceSheet(run.period), getProfitLoss(run.period), getCashFlow(run.period), getLedgerSummary(run.period)]); const reports = [["balance-sheet", normalizeBalanceSheetPayload(balanceRaw), balanceRaw, "account/balancenew"], ["profit-loss", normalizeProfitLossPayload(profitRaw), profitRaw, "account/gainloss"], ["cash-flow", normalizeCashFlowPayload(cashRaw), cashRaw, "account/cashflowstatement"], ["ledger-summary", normalizeLedgerSummaryPayload(ledgerRaw), ledgerRaw, "account/ledger2"]] as const; for (const [reportType, normalizedPayload, rawPayload, sourceEndpoint] of reports) { const result = validateMonthlyReportPayload(reportType, normalizedPayload); await upsertMonthlyReport({ period: run.period, year: periodParts(run.period).year, month: periodParts(run.period).month, reportType, normalizedPayload: safeRecord(normalizedPayload), rawPayload: safeRecord(rawPayload), sourceEndpoint, currency: "IDR", validated: result.validated, validationNote: result.note }, context); } return updateFinancialSyncRun(runId, { phase: "ledger-details", reportsCompleted: [...reportTypes], status: "running" }, context); }
+export async function stepFinancialSync(runId: string, context?: FinancialCollections, deadlineAt?: number, now: () => number = Date.now) { const run = await getFinancialSyncRun(runId, context); if (!run) throw new Error("Sync run tidak ditemukan."); if (run.status === "success" || run.finalized === true) return run; const invocationId = randomUUID(); if (run.phase === "monthly-reports") { const [balanceRaw, profitRaw, cashRaw, ledgerRaw] = await Promise.all([getBalanceSheet(run.period), getProfitLoss(run.period), getCashFlow(run.period), getLedgerSummary(run.period)]); const reports = [["balance-sheet", normalizeBalanceSheetPayload(balanceRaw), balanceRaw, "account/balancenew"], ["profit-loss", normalizeProfitLossPayload(profitRaw), profitRaw, "account/gainloss"], ["cash-flow", normalizeCashFlowPayload(cashRaw), cashRaw, "account/cashflowstatement"], ["ledger-summary", normalizeLedgerSummaryPayload(ledgerRaw), ledgerRaw, "account/ledger2"]] as const; for (const [reportType, normalizedPayload, rawPayload, sourceEndpoint] of reports) { const result = validateMonthlyReportPayload(reportType, normalizedPayload, run.accountCodes.length); await upsertMonthlyReport({ period: run.period, year: periodParts(run.period).year, month: periodParts(run.period).month, reportType, normalizedPayload: safeRecord(normalizedPayload), rawPayload: safeRecord(rawPayload), sourceEndpoint, currency: "IDR", validated: result.validated, validationNote: result.note }, context); } return updateFinancialSyncRun(runId, { phase: "ledger-details", reportsCompleted: [...reportTypes], status: "running" }, context); }
  if (run.phase === "ledger-details") {
   // C1 — akun yang gagal TIDAK PERNAH dianggap selesai: kode akunnya disimpan
   // eksplisit di run (failedAccountCodes) sehingga bertahan lintas invocation,
@@ -149,7 +161,33 @@ export async function stepFinancialSync(runId: string, context?: FinancialCollec
     await bulkUpsertLedgerEntries(code, run.period, normalized.entries as unknown as Array<Record<string, unknown>>, context);
     records += normalized.totalRecords;
     if (failed.delete(code)) recovered.add(code);
-   } catch {
+   } catch (error) {
+    // Error 401 (akses habis/ditolak) tidak boleh ditelan — hentikan loop segera,
+    // catat pesan 401 yang jujur agar Connection Health menampilkan AKSES_API_BERMASALAH,
+    // dan jangan memajukan cursor melewati akun yang ditolak.
+    if (isConnectionExpiredError(error)) {
+      const prevAttempts = (attempts.get(code) ?? 1) - 1;
+      if (prevAttempts <= 0) attempts.delete(code);
+      else attempts.set(code, prevAttempts);
+      const cursorNow = Math.min(run.accountCursor + processedNewCount, run.accountCodes.length);
+      await updateFinancialSyncRun(
+        runId,
+        {
+          accountCursor: cursorNow,
+          accountsProcessed: cursorNow,
+          recordsProcessed: run.recordsProcessed + records,
+          failedAccountCodes: [...failed],
+          recoveredAccountCodes: [...recovered],
+          accountAttempts: writeAttempts(attempts),
+          status: "failed",
+          phase: "ledger-details",
+          finalized: false,
+          errorMessage: "HTTP 401 — Koneksi laporan keuangan Olsera kedaluwarsa (Unauthorized).",
+        },
+        context,
+      );
+      throw error;
+    }
     failed.add(code);
    }
    if (!isRetry) processedNewCount++;

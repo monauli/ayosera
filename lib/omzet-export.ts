@@ -571,11 +571,13 @@ function buildSummarySheet(wb: ExcelJS.Workbook, input: OmzetExportInput) {
   styleHeaderCell(ws.getCell(4, totalFieldCol));
   ws.getColumn(totalFieldCol).width = 15;
 
-  // Agregasi HANYA tanggal yang diekspor → hanya baris tanggal itu yang terisi.
+  // Agregasi HANYA tanggal pada bulan yang diekspor → mencegah kebocoran lintas bulan.
+  const monthPrefix = input.date.slice(0, 7);
   const agg = new Map<string, number>(); // key `${day}|${col}`
   for (const b of input.dayBookings) {
-    const day = Number((b.date || "").slice(8, 10));
-    if (!day) continue;
+    if (!b.date || !/^\d{4}-\d{2}-\d{2}$/.test(b.date) || b.date.slice(0, 7) !== monthPrefix) continue;
+    const day = Number(b.date.slice(8, 10));
+    if (day < 1 || day > daysInMonth) continue;
     const ci = courtCols.find((c) => matchesCourtColumn(c.court, b.field_name));
     if (!ci) continue;
     const col = isAyoSource(b, input) ? ci.ayoCol : ci.walkCol;

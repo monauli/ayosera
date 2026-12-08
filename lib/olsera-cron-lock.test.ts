@@ -15,7 +15,14 @@ class DuplicateKeyError extends Error {
  * sudah ada — dilempar sebagai duplicate key, persis seperti race dua upsert
  * pertama pada index unik _id). */
 class FakeLockCollection {
-  doc: Record<string, unknown> | null = null;
+  docs = new Map<string, Record<string, unknown>>();
+  get doc(): Record<string, unknown> | null {
+    return this.docs.get("olsera-sync") ?? this.docs.values().next().value ?? null;
+  }
+  set doc(value: Record<string, unknown> | null) {
+    this.docs.clear();
+    if (value && typeof value._id === "string") this.docs.set(value._id, value);
+  }
 
   private matchesFilter(doc: Record<string, unknown>, filter: Record<string, unknown>): boolean {
     return Object.entries(filter).every(([key, value]) => {
@@ -33,29 +40,36 @@ class FakeLockCollection {
     update: { $set: Record<string, unknown> },
     options: { upsert?: boolean; returnDocument?: "after" } = {},
   ) {
-    if (this.doc && this.matchesFilter(this.doc, filter)) {
-      Object.assign(this.doc, update.$set);
-      return { ...this.doc };
+    const id = String(filter._id ?? "");
+    const existing = this.docs.get(id) ?? null;
+    if (existing && this.matchesFilter(existing, filter)) {
+      Object.assign(existing, update.$set);
+      return { ...existing };
     }
     if (!options.upsert) return null;
     // _id sudah ada tapi filter (mis. lockedUntil <= now) tidak cocok -> lock aktif milik proses lain.
-    if (this.doc && this.doc._id === filter._id) {
+    if (existing && existing._id === filter._id) {
       throw new DuplicateKeyError("E11000 duplicate key");
     }
-    this.doc = { _id: filter._id, ...update.$set };
-    return { ...this.doc };
+    const created = { _id: filter._id, ...update.$set };
+    this.docs.set(id, created);
+    return { ...created };
   }
 
   async updateOne(filter: Record<string, unknown>, update: { $set: Record<string, unknown> }) {
-    if (this.doc && this.matchesFilter(this.doc, filter)) {
-      Object.assign(this.doc, update.$set);
+    const id = String(filter._id ?? "");
+    const existing = this.docs.get(id) ?? null;
+    if (existing && this.matchesFilter(existing, filter)) {
+      Object.assign(existing, update.$set);
       return { matchedCount: 1, modifiedCount: 1 };
     }
     return { matchedCount: 0, modifiedCount: 0 };
   }
 
   async findOne(filter: Record<string, unknown>) {
-    if (this.doc && this.matchesFilter(this.doc, filter)) return { ...this.doc };
+    const id = String(filter._id ?? "");
+    const existing = this.docs.get(id) ?? null;
+    if (existing && this.matchesFilter(existing, filter)) return { ...existing };
     return null;
   }
 }
@@ -164,4 +178,14 @@ test("withOlseraSyncLock: proses kedua diblokir selama proses pertama masih meme
   releaseFirst();
   const first = await firstPromise;
   assert.equal(first.locked, false);
+});
+
+test("lock terpisah: sales/inventory dan financial tidak saling memblokir", async () => {
+  fakeCollection.doc = null;
+  const salesLock = await acquireOlseraSyncLock("sales", "cron", 60_000);
+  assert.equal(salesLock.ok, true);
+  const financialLock = await acquireOlseraSyncLock("financial", "cron", 60_000);
+  assert.equal(financialLock.ok, true);
+  const inventoryLock = await acquireOlseraSyncLock("inventory", "cron", 60_000);
+  assert.equal(inventoryLock.ok, false);
 });

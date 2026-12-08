@@ -223,6 +223,7 @@ export async function writeMongoSyncLog(options: {
   type: SyncLogDocument["type"];
   status: SyncLogDocument["status"];
   message?: string;
+  errorMessage?: string;
   recordsProcessed: number;
   startedAt: Date;
   finishedAt?: Date;
@@ -241,6 +242,7 @@ export async function writeMongoSyncLog(options: {
       status: options.status,
       recordsProcessed: options.recordsProcessed,
       message: options.message,
+      ...(options.errorMessage ? { errorMessage: options.errorMessage } : {}),
       startedAt: options.startedAt,
       finishedAt: options.finishedAt ?? new Date(),
       inserted: options.inserted,

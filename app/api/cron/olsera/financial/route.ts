@@ -23,5 +23,9 @@ export const maxDuration = 300;
 export async function POST(request: Request) {
   const input = await request.json().catch(() => undefined);
   const { status, body } = await runOlseraFinancialCron(request.headers.get("authorization"), { ...input, scope: "auto" });
-  return NextResponse.json(body, { status });
+  const softError = new URL(request.url).searchParams.get("softError") === "1";
+  const httpStatus = !softError && status === 200 && body.success === false
+    ? (body.status === "payload-invalid" ? 400 : 503)
+    : status;
+  return NextResponse.json(body, { status: httpStatus });
 }

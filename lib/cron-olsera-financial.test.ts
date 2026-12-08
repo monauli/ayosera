@@ -949,3 +949,18 @@ test("telemetry timeout/deadline memakai kode pendek yang aman", async (t) => {
   const deadlineTelemetry = financialInvocationInsertMock.mock.calls.at(-1)?.arguments[0] as Record<string, unknown>;
   assert.equal(deadlineTelemetry.safeErrorCode, "DEADLINE");
 });
+
+test("telemetry 401 connection-expired di startFinancialSync mencatat safeErrorCode AUTH dan status connection-expired", async () => {
+  resetAll();
+  const { FinancialClientError } = await import("./olsera-financial-client.ts");
+  getFinancialSyncLogForPeriodMock.mock.mockImplementationOnce(async () => null);
+  startFinancialSyncMock.mock.mockImplementationOnce(async () => {
+    throw new FinancialClientError({ status: "connection-expired", message: "HTTP 401" });
+  });
+  const res = await runOlseraFinancialCron("Bearer test-secret");
+  assert.equal(res.body.success, false);
+  assert.equal(res.body.status, "connection-expired");
+  const telemetry = financialInvocationInsertMock.mock.calls.at(-1)?.arguments[0] as Record<string, unknown>;
+  assert.equal(telemetry.safeErrorCode, "AUTH");
+  assert.equal(telemetry.status, "connection-expired");
+});

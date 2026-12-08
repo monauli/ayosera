@@ -777,7 +777,7 @@ export type OlseraInventoryStateDocument = {
  * dianggap mati) — lihat lib/olsera-cron-lock.ts.
  */
 export type OlseraSyncLockDocument = {
-  _id: "olsera-sync";
+  _id: "olsera-sync" | "olsera-sync-financial";
   runId: string;
   module: "sales" | "inventory" | "financial";
   source: "cron" | "manual";

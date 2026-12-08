@@ -138,16 +138,29 @@ export function canonicalOmsetCategoryBookings(bookings: BookingDocument[], paym
   return paymentEvents ? withCanonicalPaymentAmountsKeepUncovered(bookings, dashboardPaymentAmountsByBooking(paymentEvents)) : bookings;
 }
 
-export function courtCategoryAmounts(bookings: readonly BookingDocument[], dayCount: number) {
+const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Mengubah tanggal ISO `YYYY-MM-DD` menjadi indeks hari 0-based dalam satu bulan.
+ * Bila `month` (`YYYY-MM`) disertakan, tanggal dari bulan lain selalu ditolak (-1)
+ * agar data atau koreksi historis tidak pernah bocor ke bulan lain.
+ */
+export function monthDayIndex(date: string, dayCount: number, month?: string): number {
+  if (!ISO_DATE_PATTERN.test(date)) return -1;
+  if (month && date.slice(0, 7) !== month) return -1;
+  const index = Number(date.slice(8, 10)) - 1;
+  return Number.isInteger(index) && index >= 0 && index < dayCount ? index : -1;
+}
+
+export function courtCategoryAmounts(bookings: readonly BookingDocument[], dayCount: number, month?: string) {
   const zeros = () => new Array<number>(dayCount).fill(0);
-  const dayIndex = (date: string) => Number(date.slice(8, 10)) - 1;
   const padel = zeros();
   const pickle = zeros();
   let hasBooking = false;
   for (const booking of bookings) {
     if (!isDisplayEligibleTransaction(booking)) continue;
-    const index = dayIndex(booking.date ?? "");
-    if (index < 0 || index >= dayCount) continue;
+    const index = monthDayIndex(booking.date ?? "", dayCount, month);
+    if (index < 0) continue;
     const amount = getFieldRevenueAmount(booking);
     if (amount) hasBooking = true;
     if (/pickle/i.test(booking.field_name ?? "")) pickle[index] += amount;
@@ -165,45 +178,72 @@ type RacketCategoryItem = {
 // Koreksi overlap yang dikonfirmasi dari perbandingan laporan September 2026:
 // satu baris Standard Rp30.000 pada 27 September sudah terwakili di sumber
 // AYO. Baris Standard 30 September tetap merupakan transaksi Olsera.
-const STANDARD_RACKET_OVERLAP_CORRECTIONS = new Map<string, number>([
+export const STANDARD_RACKET_OVERLAP_CORRECTIONS: ReadonlyMap<string, number> = new Map<string, number>([
   ["2026-09-27", 30_000],
 ]);
+
+/** Ambil hanya koreksi overlap yang berada tepat pada bulan `YYYY-MM` target. */
+export function standardRacketOverlapCorrectionsForMonth(
+  month: string,
+  corrections: ReadonlyMap<string, number> = STANDARD_RACKET_OVERLAP_CORRECTIONS,
+): Map<string, number> {
+  const scoped = new Map<string, number>();
+  for (const [date, amount] of corrections) {
+    if (!ISO_DATE_PATTERN.test(date) || date.slice(0, 7) !== month) continue;
+    const value = Math.max(0, Number(amount) || 0);
+    if (value > 0) scoped.set(date, (scoped.get(date) ?? 0) + value);
+  }
+  return scoped;
+}
 
 /**
  * Menyatukan penjualan sewa raket Olsera dengan add-on AYO.
  *
  * Add-on AYO belum membawa tipe raket di file import, sehingga sesuai format
  * laporan operasional saat ini seluruhnya masuk ke Premium. Koreksi overlap
- * Standard diterapkan dari map koreksi tanggal yang sudah diverifikasi, bukan
- * dengan mengurangi otomatis semua transaksi pada tanggal yang punya add-on.
+ * Standard diterapkan dari map koreksi tanggal penuh (`YYYY-MM-DD`) yang sudah
+ * diverifikasi dan dicocokkan per tanggal eksak serta bulan target (`month`)
+ * agar koreksi satu tanggal tidak pernah memengaruhi bulan lain.
  */
 export function racketCategoryAmounts(
   items: readonly RacketCategoryItem[],
   ayoAddonByDate: ReadonlyMap<string, number>,
   dayCount: number,
   standardOverlapByDate: ReadonlyMap<string, number> = new Map(),
+  month?: string,
 ) {
   const zeros = () => new Array<number>(dayCount).fill(0);
-  const dayIndex = (date: string) => Number(date.slice(8, 10)) - 1;
   const standard = zeros();
   const premium = zeros();
+  const standardByDate = new Map<string, number>();
 
   for (const item of items) {
-    const idx = dayIndex(item.date);
-    if (idx < 0 || idx >= dayCount) continue;
-    const isPremium = /PREMIUM/i.test(item.itemName);
-    (isPremium ? premium : standard)[idx] += item.amount;
+    const idx = monthDayIndex(item.date, dayCount, month);
+    if (idx < 0) continue;
+    if (/PREMIUM/i.test(item.itemName)) {
+      premium[idx] += item.amount;
+    } else {
+      standardByDate.set(item.date, (standardByDate.get(item.date) ?? 0) + item.amount);
+    }
   }
 
   for (const [date, amount] of standardOverlapByDate) {
-    const idx = dayIndex(date);
-    if (idx < 0 || idx >= dayCount) continue;
-    standard[idx] = Math.max(0, standard[idx] - Math.max(0, Number(amount) || 0));
+    const idx = monthDayIndex(date, dayCount, month);
+    if (idx < 0) continue;
+    const current = standardByDate.get(date);
+    if (current === undefined) continue;
+    standardByDate.set(date, Math.max(0, current - Math.max(0, Number(amount) || 0)));
+  }
+
+  for (const [date, amount] of standardByDate) {
+    const idx = monthDayIndex(date, dayCount, month);
+    if (idx < 0) continue;
+    standard[idx] += amount;
   }
 
   for (const [date, amount] of ayoAddonByDate) {
-    const idx = dayIndex(date);
-    if (idx < 0 || idx >= dayCount) continue;
+    const idx = monthDayIndex(date, dayCount, month);
+    if (idx < 0) continue;
     premium[idx] += Math.max(0, Number(amount) || 0);
   }
 
@@ -281,16 +321,17 @@ export async function loadOmsetKategoriRows(month: string): Promise<OmsetKategor
   const addonAmounts = await loadRacketAddonAmounts(monthBookings.map((booking) => booking.booking_id));
   const enrichedMonthBookings = withImportedRacketAddonAmounts(monthBookings, addonAmounts);
   const zeros = () => new Array<number>(dayCount).fill(0);
-  const dayIndex = (date: string) => Number(date.slice(8, 10)) - 1;
   const ayoAddonByDate = new Map<string, number>();
   for (const booking of enrichedMonthBookings) {
     const amount = Math.max(0, Number(booking.racket_addon_amount) || 0);
-    if (amount > 0 && booking.date) ayoAddonByDate.set(booking.date, (ayoAddonByDate.get(booking.date) ?? 0) + amount);
+    if (amount > 0 && booking.date && monthDayIndex(booking.date, dayCount, month) >= 0) {
+      ayoAddonByDate.set(booking.date, (ayoAddonByDate.get(booking.date) ?? 0) + amount);
+    }
   }
 
   // Booking lapangan → Padel / Pickleball per tanggal (pola sama dengan
   // Summary Omzet Harian: display-eligible + getRevenueAmount).
-  const { padel, pickle, hasBooking } = courtCategoryAmounts(enrichedMonthBookings, dayCount);
+  const { padel, pickle, hasBooking } = courtCategoryAmounts(enrichedMonthBookings, dayCount, month);
 
   // Item Olsera → per (kategori, tanggal); canonical resolver yang sama dengan
   // dashboard & Export Kategori Penjualan.
@@ -303,8 +344,8 @@ export async function loadOmsetKategoriRows(month: string): Promise<OmsetKategor
   };
   const racketItems: RacketCategoryItem[] = [];
   for (const item of items) {
-    const idx = dayIndex(item.date);
-    if (idx < 0 || idx >= dayCount) continue;
+    const idx = monthDayIndex(item.date, dayCount, month);
+    if (idx < 0) continue;
     let category = resolverCtx ? resolveStoredItemCategory(item, resolverCtx) : UNKNOWN_CATEGORY;
     if (category === UNKNOWN_CATEGORY) {
       // Last-resort tampilan laporan (bukan metode mapping utama) — item
@@ -319,7 +360,13 @@ export async function loadOmsetKategoriRows(month: string): Promise<OmsetKategor
     add(category, idx, item.amount);
   }
 
-  const racketAmounts = racketCategoryAmounts(racketItems, ayoAddonByDate, dayCount, STANDARD_RACKET_OVERLAP_CORRECTIONS);
+  const racketAmounts = racketCategoryAmounts(
+    racketItems,
+    ayoAddonByDate,
+    dayCount,
+    standardRacketOverlapCorrectionsForMonth(month),
+    month,
+  );
   byCategory.set("@RAKET_STANDAR", racketAmounts.standard);
   byCategory.set("@RAKET_PREMIUM", racketAmounts.premium);
 

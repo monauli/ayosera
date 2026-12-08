@@ -18,6 +18,11 @@ const MONEY_FMT = "#,##0";
 const HEADER_FILL = "FFF2F2F2";
 const YELLOW = "FFFFFF00";
 
+function roundIdr(value: number): number {
+  const rounded = Math.round(Number.isFinite(value) ? value : 0);
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
 function solidFill(argb: string): ExcelJS.FillPattern {
   return { type: "pattern", pattern: "solid", fgColor: { argb } };
 }
@@ -224,6 +229,7 @@ export async function buildOlseraOmsetWorkbook(input: OlseraOmsetExportInput): P
   const wb = new ExcelJS.Workbook();
   wb.creator = "Olsera Integration";
   wb.created = new Date();
+  wb.calcProperties.fullCalcOnLoad = true;
 
   buildMatrixSheet(wb, {
     sheetName: "Omset Keseluruhan",
@@ -232,7 +238,10 @@ export async function buildOlseraOmsetWorkbook(input: OlseraOmsetExportInput): P
     end,
     categories,
     dates,
-    valueFor: (category, date) => omsetAgg.get(`${category}|${date}`),
+    valueFor: (category, date) => {
+      const value = omsetAgg.get(`${category}|${date}`);
+      return value === undefined ? undefined : roundIdr(value);
+    },
   });
 
   buildMatrixSheet(wb, {
@@ -242,7 +251,10 @@ export async function buildOlseraOmsetWorkbook(input: OlseraOmsetExportInput): P
     end,
     categories,
     dates,
-    valueFor: (category, date) => labaAgg.get(`${category}|${date}`),
+    valueFor: (category, date) => {
+      const value = labaAgg.get(`${category}|${date}`);
+      return value === undefined ? undefined : roundIdr(value);
+    },
   });
 
   const arrayBuffer = await wb.xlsx.writeBuffer();

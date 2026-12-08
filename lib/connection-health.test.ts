@@ -386,3 +386,46 @@ test("ModuleHealth tidak pernah membawa field token/secret/Authorization/Mongo U
     assert.ok(!keys.some((k) => k.toLowerCase() === forbidden.toLowerCase()), `field ${forbidden} tidak boleh ada di ModuleHealth`);
   }
 });
+
+test("getOlseraFinancialHealth: penolakan akses awal pada cron invocation (AUTH/connection-expired) tetap dilaporkan BERMASALAH", async () => {
+  fakeCollections = {
+    olseraFinancialSyncLogs: new FakeCollection([
+      { status: "success", startedAt: new Date("2026-08-08T05:00:00Z"), completedAt: new Date("2026-08-08T05:05:00Z"), errorMessage: null },
+    ]),
+    olseraFinancialCronInvocations: new FakeCollection([
+      { status: "connection-expired", safeErrorCode: "AUTH", startedAt: new Date("2026-08-09T09:00:00Z") },
+    ]),
+  };
+  const result = await getOlseraFinancialHealth(NOW);
+  assert.equal(result.status, "BERMASALAH");
+  assert.equal(result.issue, "AKSES_API_BERMASALAH");
+});
+
+test("staleness: jadwal harian yang tidak sukses >48 jam dan financial >7 hari dilaporkan BERMASALAH + SINKRONISASI_MACET", async () => {
+  const staleBooking = buildModuleHealth("ayo-booking", "AYO Booking", {
+    lastSuccessfulSyncAt: new Date("2026-08-05T08:00:00Z"), // >48 jam sebelum NOW
+    lastAttemptAt: new Date("2026-08-05T08:00:00Z"),
+    lastError: null,
+    now: NOW,
+  });
+  assert.equal(staleBooking.status, "BERMASALAH");
+  assert.equal(staleBooking.issue, "SINKRONISASI_MACET");
+
+  const staleSales = buildModuleHealth("olsera-sales", "Olsera Sales", {
+    lastSuccessfulSyncAt: new Date("2026-08-06T08:00:00Z"), // >48 jam
+    lastAttemptAt: new Date("2026-08-06T08:00:00Z"),
+    lastError: null,
+    now: NOW,
+  });
+  assert.equal(staleSales.status, "BERMASALAH");
+  assert.equal(staleSales.issue, "SINKRONISASI_MACET");
+
+  const staleFinancial = buildModuleHealth("olsera-financial", "Olsera Financial", {
+    lastSuccessfulSyncAt: new Date("2026-07-30T08:00:00Z"), // >7 hari
+    lastAttemptAt: new Date("2026-07-30T08:00:00Z"),
+    lastError: null,
+    now: NOW,
+  });
+  assert.equal(staleFinancial.status, "BERMASALAH");
+  assert.equal(staleFinancial.issue, "SINKRONISASI_MACET");
+});

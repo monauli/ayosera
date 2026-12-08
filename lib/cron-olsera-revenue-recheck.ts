@@ -81,6 +81,15 @@ import { assertOmzetPeriodNotLocked, OmzetPeriodLockError } from "@/lib/reconcil
 import { currentStoreId } from "@/lib/olsera-store-id";
 import { isDatabaseTimeoutError, withDatabaseRetry } from "@/lib/mongodb-errors";
 import { collections, withMongo } from "@/lib/mongodb";
+import { notifyOperationalAlertSafe } from "@/lib/alert-notifier";
+
+function isConnectionExpiredError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const safe = (error as { safe?: { status?: unknown } }).safe;
+  if (safe && safe.status === "connection-expired") return true;
+  const message = error instanceof Error ? error.message : "";
+  return /\b401\b|unauthorized|kedaluwarsa/i.test(message);
+}
 
 /**
  * Slot (akun) maksimum diproses per invocation — pagar atas, bukan target,
@@ -163,7 +172,7 @@ export async function runOlseraRevenueRecheckCron(authHeader: string | null, now
   let telemetryStatus = "no-op";
   let telemetrySteps = 0;
   let telemetryCheckpoint: number | null = null;
-  let telemetrySafeErrorCode: "TIMEOUT" | "DEADLINE" | "UNKNOWN" | null = null;
+  let telemetrySafeErrorCode: "TIMEOUT" | "DEADLINE" | "AUTH" | "UNKNOWN" | null = null;
 
   function noop(status: string, period: string | null) {
     telemetryStatus = status;
@@ -234,12 +243,40 @@ export async function runOlseraRevenueRecheckCron(authHeader: string | null, now
           await bulkUpsertLedgerEntries(code, period, normalized.entries as unknown as Array<Record<string, unknown>>);
           if (normalized.totalRecords !== rowsBefore) changed.push({ code, rowsBefore, rowsAfter: normalized.totalRecords, at: new Date() });
         }
-      } catch {
-        // Kegagalan satu akun (timeout/error Olsera) TIDAK menghentikan
+      } catch (error) {
+        // Error 401 (akses habis/ditolak) tidak boleh ditelan — hentikan segera,
+        // simpan cursor terakhir tanpa melewati akun gagal, dan kirim peringatan.
+        if (isConnectionExpiredError(error)) {
+          await updateFinancialSyncRun(run._id, { revenueRecheck: { ...state, cursor, attempts: attempts + 1, changed } });
+          telemetrySteps = processed;
+          telemetryCheckpoint = cursor;
+          telemetryStatus = "connection-expired";
+          telemetrySafeErrorCode = "AUTH";
+          notifyOperationalAlertSafe({
+            key: "cron-failed:olsera-revenue-recheck:auth",
+            severity: "critical",
+            title: "Cek Ulang Pendapatan Olsera ditolak (akses habis)",
+            message: `Penarikan ulang buku besar periode ${period} berhenti di akun ${code} karena akses Olsera ditolak (401).`,
+          });
+          return {
+            status: 200,
+            body: {
+              success: false,
+              mode: "cron",
+              module: "financial-revenue-recheck",
+              runId,
+              period,
+              status: "connection-expired",
+              stepsExecuted: processed,
+              cursor,
+              accountsTotal: state.accountCodes.length,
+              changedCount: changed.length,
+              completed: false,
+            },
+          };
+        }
+        // Kegagalan satu akun (timeout/error Olsera sementara) TIDAK menghentikan
         // ronde — murni dicatat sebagai audit (attempts), cursor tetap maju.
-        // Akun ini akan tetap kena giliran lagi di RONDE MINGGUAN berikutnya
-        // (bukan retry dalam ronde yang sama seperti failedAccountCodes di
-        // sync utama — kebutuhan re-check ini jauh lebih longgar).
         attempts++;
       }
       cursor++;
@@ -289,7 +326,7 @@ export async function runOlseraRevenueRecheckCron(authHeader: string | null, now
         ["ledger-summary", normalizeLedgerSummaryPayload(ledgerRaw), ledgerRaw, "account/ledger2"],
       ] as const;
       for (const [reportType, normalizedPayload, rawPayload, sourceEndpoint] of reports) {
-        const result = validateMonthlyReportPayload(reportType, normalizedPayload);
+        const result = validateMonthlyReportPayload(reportType, normalizedPayload, state.accountCodes.length);
         await upsertMonthlyReport({ period, year, month, reportType, normalizedPayload: safeRecord(normalizedPayload), rawPayload: safeRecord(rawPayload), sourceEndpoint, currency: "IDR", validated: result.validated, validationNote: result.note });
       }
     }
@@ -304,9 +341,15 @@ export async function runOlseraRevenueRecheckCron(authHeader: string | null, now
       return { status: 504, body: { status: "database-timeout", module: "financial-revenue-recheck", runId, period: telemetryPeriod, safeErrorCode: "mongodb-timeout" } };
     }
     console.error(`[cron:olsera:financial:revenue-recheck] runId=${runId} gagal`, error instanceof Error ? error.message : error);
-    telemetrySafeErrorCode = "UNKNOWN";
-    telemetryStatus = "step-failed";
-    return { status: 200, body: { success: false, mode: "cron", module: "financial-revenue-recheck", runId, period: telemetryPeriod, status: "step-failed", completed: false } };
+    telemetrySafeErrorCode = isConnectionExpiredError(error) ? "AUTH" : "UNKNOWN";
+    telemetryStatus = isConnectionExpiredError(error) ? "connection-expired" : "step-failed";
+    notifyOperationalAlertSafe({
+      key: `cron-failed:olsera-revenue-recheck:${telemetryStatus}`,
+      severity: "warning",
+      title: "Cron Cek Ulang Pendapatan Olsera gagal",
+      message: `Periode ${telemetryPeriod ?? "-"} berhenti dengan status ${telemetryStatus}.`,
+    });
+    return { status: 200, body: { success: false, mode: "cron", module: "financial-revenue-recheck", runId, period: telemetryPeriod, status: telemetryStatus, completed: false } };
   } finally {
     try {
       await withDatabaseRetry(() => releaseOlseraSyncLock(runId));

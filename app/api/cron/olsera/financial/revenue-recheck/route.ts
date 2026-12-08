@@ -15,5 +15,7 @@ export const maxDuration = 300;
  */
 export async function POST(request: Request) {
   const { status, body } = await runOlseraRevenueRecheckCron(request.headers.get("authorization"));
-  return NextResponse.json(body, { status });
+  const softError = new URL(request.url).searchParams.get("softError") === "1";
+  const httpStatus = !softError && status === 200 && body.success === false ? 503 : status;
+  return NextResponse.json(body, { status: httpStatus });
 }

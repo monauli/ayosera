@@ -412,3 +412,19 @@ test("isRevenueRecheckRoundInProgress: ronde sudah finalized (roundFinishedAt te
   const state: FakeRevenueRecheckState = { accountCodes: [], cursor: 9, roundStartedAt: new Date(), roundFinishedAt: new Date(), attempts: 0, changed: [] };
   assert.equal(isRevenueRecheckRoundInProgress(state), false);
 });
+
+test("error 401 connection-expired di tengah ronde menghentikan loop segera tanpa memajukan cursor", async () => {
+  resetAll();
+  const midRound: FakeRevenueRecheckState = { accountCodes: [...FAKE_ACCOUNT_CODES], cursor: 10, roundStartedAt: new Date(Date.now() - 60_000), roundFinishedAt: null, attempts: 0, changed: [] };
+  getFinancialSyncLogForPeriodMock.mock.mockImplementationOnce(async () => fakeSyncLog({ status: "success", revenueRecheck: midRound }));
+  getLedgerDetailMock.mock.mockImplementationOnce(async () => {
+    const err = Object.assign(new Error("HTTP 401 Unauthorized"), { safe: { status: "connection-expired", message: "Koneksi Olsera kedaluwarsa." } });
+    throw err;
+  });
+
+  const res = await runOlseraRevenueRecheckCron("Bearer test-secret");
+  assert.equal(res.body.success, false);
+  assert.equal(res.body.status, "connection-expired");
+  assert.equal(res.body.cursor, 10, "cursor tidak boleh maju melewati akun yang ditolak 401");
+  assert.equal(getLedgerDetailMock.mock.callCount(), 1, "loop langsung berhenti pada 401 pertama");
+});

@@ -81,8 +81,8 @@ export async function POST(request: Request) {
     }).catch((error) => ({ skipped: false, reason: "failed", error: error instanceof Error ? error.message.replace(/AYO_MOBILE_TOKEN\s*[=:]\s*[^\s&]+/gi, "AYO_MOBILE_TOKEN=[redacted]") : "failed" }));
     return NextResponse.json({ ...result, paymentEvents });
   } catch (error) {
-    await logSyncFailure({ type: "manual", startedAt, error });
-
+    // Penolakan auth (401/403), payload tidak valid (400), atau periode terkunci (423)
+    // bukan kegagalan koneksi AYO — jangan tulis ke syncLogs agar tidak memicu status merah palsu.
     if (error instanceof Response) return error;
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: "Invalid sync filter payload" }, { status: 400 });
@@ -90,6 +90,7 @@ export async function POST(request: Request) {
     if (error instanceof OmzetPeriodLockError) {
       return NextResponse.json({ error: error.message }, { status: 423 });
     }
+    await logSyncFailure({ type: "manual", startedAt, error });
     console.error(error);
     return NextResponse.json({ error: "Sync failed" }, { status: 500 });
   }

@@ -56,6 +56,20 @@ import { verifyCronSecret } from "@/lib/olsera-cron-auth";
 import { acquireOlseraSyncLock, releaseOlseraSyncLock } from "@/lib/olsera-cron-lock";
 import { isDatabaseTimeoutError, withDatabaseRetry } from "@/lib/mongodb-errors";
 import { collections, withMongo } from "@/lib/mongodb";
+import { notifyOperationalAlertSafe } from "@/lib/alert-notifier";
+
+async function isPeriodLockedSafely(period: string): Promise<boolean> {
+  try {
+    const [{ currentStoreId }, { getOmzetPeriodLock }] = await Promise.all([
+      import("@/lib/olsera-store-id"),
+      import("@/lib/reconciliation-omzet-period-lock"),
+    ]);
+    const lock = await getOmzetPeriodLock(currentStoreId(), period);
+    return lock?.status === "locked";
+  } catch {
+    return false;
+  }
+}
 
 // Lock dipegang selama seluruh batch step (bukan hanya satu step) — lease
 // harus lebih longgar dari TIME_BUDGET_MS supaya tidak kedaluwarsa di
@@ -418,7 +432,8 @@ export async function runOlseraFinancialCron(
   let stepsExecuted = 0;
   let telemetryPeriod: string | null = null;
   let telemetryRun: Partial<FinancialSyncRun> | null = null;
-  let telemetrySafeErrorCode: "ERROR" | "TIMEOUT" | "DEADLINE" | "UNKNOWN" | null = null;
+  let telemetryStatusOverride: string | null = null;
+  let telemetrySafeErrorCode: "AUTH" | "ERROR" | "TIMEOUT" | "DEADLINE" | "UNKNOWN" | null = null;
   const telemetryStartedAt = new Date(startedAt);
   console.log(`[cron:olsera:financial] runId=${runId} period=${currentPeriod} startedAt=${new Date(startedAt).toISOString()}`);
   try {
@@ -504,6 +519,23 @@ export async function runOlseraFinancialCron(
     }
 
     const { year: y, month: m } = { year: period.slice(0, 4), month: period.slice(5) };
+    if (await isPeriodLockedSafely(period)) {
+      console.log(`[cron:olsera:financial] runId=${runId} period=${period} dilewati karena periode sudah dikunci.`);
+      return {
+        status: 200,
+        body: {
+          success: true,
+          mode: "cron",
+          module: "financial",
+          runId,
+          period,
+          status: "period-locked",
+          stepsExecuted: 0,
+          completed: true,
+          nextCheckpoint: null,
+        },
+      };
+    }
     const needsFreshRun = startFresh || !existing;
     // Phase 3C.5.2 — startFinancialSync() memanggil getAccounts() (2 request
     // Olsera) DI LUAR loop step, jadi satu-satunya kerja Olsera di invocation
@@ -559,6 +591,8 @@ export async function runOlseraFinancialCron(
 
       const stepped = await stepFinancialSync(run._id, undefined, deadlineAt);
       if (!stepped) {
+        telemetrySafeErrorCode = "ERROR";
+        telemetryStatusOverride = "step-failed";
         console.error(`[cron:olsera:financial] runId=${runId} period=${period} run tidak ditemukan setelah step ${stepsExecuted + 1}.`);
         return {
           status: 200,
@@ -623,9 +657,16 @@ export async function runOlseraFinancialCron(
       };
     }
     if (error instanceof FinancialClientError) {
-      telemetrySafeErrorCode = "ERROR";
       const status = error.safe.status === "connection-expired" ? "connection-expired" : "step-failed";
+      telemetrySafeErrorCode = status === "connection-expired" ? "AUTH" : "ERROR";
+      telemetryStatusOverride = status;
       console.error(`[cron:olsera:financial] runId=${runId} stepsExecuted=${stepsExecuted} safeErrorCode=${status}`);
+      notifyOperationalAlertSafe({
+        key: `cron-failed:olsera-financial:${status}`,
+        severity: status === "connection-expired" ? "critical" : "warning",
+        title: status === "connection-expired" ? "Akses Laporan Keuangan Olsera habis/ditolak" : "Cron Laporan Keuangan Olsera gagal",
+        message: `Periode ${telemetryPeriod ?? currentPeriod} berhenti (${status}) setelah ${stepsExecuted} langkah.`,
+      });
       return {
         status: 200,
         body: { success: false, mode: "cron", module: "financial", runId, period: currentPeriod, status, stepsExecuted, completed: false },
@@ -633,6 +674,13 @@ export async function runOlseraFinancialCron(
     }
     console.error(`[cron:olsera:financial] runId=${runId} stepsExecuted=${stepsExecuted} gagal`, error instanceof Error ? error.message : error);
     telemetrySafeErrorCode = "UNKNOWN";
+    telemetryStatusOverride = "step-failed";
+    notifyOperationalAlertSafe({
+      key: "cron-failed:olsera-financial:step-failed",
+      severity: "warning",
+      title: "Cron Laporan Keuangan Olsera gagal",
+      message: `Periode ${telemetryPeriod ?? currentPeriod} mengalami galat tak terduga setelah ${stepsExecuted} langkah.`,
+    });
     return {
       status: 200,
       body: { success: false, mode: "cron", module: "financial", runId, period: currentPeriod, status: "step-failed", stepsExecuted, completed: false },
@@ -651,7 +699,7 @@ export async function runOlseraFinancialCron(
           _id: `${runId}:${finishedAt.getTime()}`,
           cronRunId: runId,
           period: telemetryPeriod,
-          status: telemetryRun?.status ?? "no-op",
+          status: telemetryStatusOverride ?? telemetryRun?.status ?? "no-op",
           startedAt: telemetryStartedAt,
           finishedAt,
           durationMs: finishedAt.getTime() - startedAt,

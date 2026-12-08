@@ -15,6 +15,11 @@ type OlseraTokenCache = {
 
 let tokenCache: OlseraTokenCache | null = null;
 
+/** Hapus cache token Open API in-memory saat upstream menolak dengan 401. */
+export function clearOlseraTokenCache(): void {
+  tokenCache = null;
+}
+
 export type OlseraSalesCategory = {
   kategori: string;
   totalPenjualan: number;

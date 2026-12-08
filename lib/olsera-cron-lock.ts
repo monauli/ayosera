@@ -19,7 +19,14 @@ import { collections, withMongo, type OlseraSyncLockDocument } from "@/lib/mongo
 // Release hanya berhasil bila runId cocok — pemilik lain tidak bisa melepas
 // lock milik proses lain.
 
-const LOCK_ID = "olsera-sync" as const;
+// Pisahkan lock Open API (sales + inventory berbagi rate limit & tabel) dari
+// lock Financial API (endpoint & koleksi terpisah) agar keduanya tidak saling tunggu.
+const OPEN_API_LOCK_ID = "olsera-sync" as const;
+const FINANCIAL_LOCK_ID = "olsera-sync-financial" as const;
+
+function lockIdForModule(module: OlseraCronModule): OlseraSyncLockDocument["_id"] {
+  return module === "financial" ? FINANCIAL_LOCK_ID : OPEN_API_LOCK_ID;
+}
 
 export type OlseraCronModule = "sales" | "inventory" | "financial";
 export type OlseraSyncLockSource = "cron" | "manual";
@@ -48,8 +55,10 @@ export async function acquireOlseraSyncLock(
     const now = new Date();
     const lockedUntil = new Date(now.getTime() + leaseMs);
 
+    const lockId = lockIdForModule(module);
+
     async function readActiveLock(): Promise<AcquireOlseraSyncLockResult> {
-      const current = await olseraSyncLocks.findOne({ _id: LOCK_ID });
+      const current = await olseraSyncLocks.findOne({ _id: lockId });
       if (current && current.lockedUntil > now) {
         return { ok: false, activeModule: current.module, runId: current.runId };
       }
@@ -60,7 +69,7 @@ export async function acquireOlseraSyncLock(
 
     try {
       const updated = await olseraSyncLocks.findOneAndUpdate(
-        { _id: LOCK_ID, lockedUntil: { $lte: now } },
+        { _id: lockId, lockedUntil: { $lte: now } },
         { $set: { runId, module, source, lockedAt: now, lockedUntil } },
         { upsert: true, returnDocument: "after" },
       );
@@ -74,14 +83,18 @@ export async function acquireOlseraSyncLock(
 }
 
 /** Release hanya berhasil bila runId cocok dengan pemegang lock saat ini. */
-export async function releaseOlseraSyncLock(runId: string): Promise<boolean> {
+export async function releaseOlseraSyncLock(runId: string, module?: OlseraCronModule): Promise<boolean> {
   return withMongo(async () => {
     const { olseraSyncLocks } = await collections();
-    const result = await olseraSyncLocks.updateOne(
-      { _id: LOCK_ID, runId },
-      { $set: { lockedUntil: new Date(0) } },
-    );
-    return result.modifiedCount === 1;
+    const candidates = module ? [lockIdForModule(module)] : [OPEN_API_LOCK_ID, FINANCIAL_LOCK_ID];
+    for (const id of candidates) {
+      const result = await olseraSyncLocks.updateOne(
+        { _id: id, runId },
+        { $set: { lockedUntil: new Date(0) } },
+      );
+      if (result.modifiedCount === 1) return true;
+    }
+    return false;
   });
 }
 
@@ -89,13 +102,18 @@ export type OlseraSyncLockStatus =
   | { locked: false; activeModule: null; runId: null }
   | { locked: true; activeModule: OlseraCronModule; runId: string; source: OlseraSyncLockSource };
 
-export async function getOlseraSyncLockStatus(): Promise<OlseraSyncLockStatus> {
+export async function getOlseraSyncLockStatus(module?: OlseraCronModule): Promise<OlseraSyncLockStatus> {
   return withMongo(async () => {
     const { olseraSyncLocks } = await collections();
-    const doc = await olseraSyncLocks.findOne({ _id: LOCK_ID });
     const now = new Date();
-    if (!doc || doc.lockedUntil <= now) return { locked: false, activeModule: null, runId: null };
-    return { locked: true, activeModule: doc.module, runId: doc.runId, source: doc.source };
+    const candidates = module ? [lockIdForModule(module)] : [OPEN_API_LOCK_ID, FINANCIAL_LOCK_ID];
+    for (const id of candidates) {
+      const doc = await olseraSyncLocks.findOne({ _id: id });
+      if (doc && doc.lockedUntil > now) {
+        return { locked: true, activeModule: doc.module, runId: doc.runId, source: doc.source };
+      }
+    }
+    return { locked: false, activeModule: null, runId: null };
   });
 }
 

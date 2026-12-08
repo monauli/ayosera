@@ -13,6 +13,11 @@ const TOTAL_BLUE = "FF9DC3E6";
 const BLACK = "FF000000";
 const FONT = "Aptos Narrow";
 
+function roundIdr(value: number): number {
+  const rounded = Math.round(Number.isFinite(value) ? value : 0);
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
 const BASE_URL = "https://api-open.olsera.co.id";
 const API_PREFIX = "/api/open-api/v1/id";
 const UNKNOWN_CATEGORY = "Tidak Diketahui";
@@ -51,6 +56,7 @@ async function fetchCategoryByNameMap(token: string): Promise<Map<string, string
     const response = await fetch(url.toString(), {
       headers: { Accept: "application/json", Authorization: `Bearer ${token}` },
       cache: "no-store",
+      signal: AbortSignal.timeout(20_000),
     });
     if (!response.ok) throw new Error(`HTTP ${response.status} saat menarik katalog produk Olsera.`);
     const body = (await response.json()) as { data?: Record<string, unknown>[]; meta?: { last_page?: number } };
@@ -272,11 +278,19 @@ function writeDateBlock(
   ws.getRow(headerRowNumber).height = 39.4;
 
   const firstDataRow = headerRowNumber + 1;
-  rows.forEach((row, index) => {
+  const roundedRows = rows.map((row) => {
+    const amount = roundIdr(row.amount);
+    const addon = roundIdr((row.addonPrice ?? 0) * row.qty);
+    const costAmount = roundIdr(row.costAmount);
+    const discount = roundIdr(row.discount);
+    const profit = amount - costAmount;
+    return { row, amount, addon, costAmount, discount, profit };
+  });
+
+  roundedRows.forEach(({ row, amount, addon, costAmount, discount, profit }, index) => {
     const rowNumber = firstDataRow + index;
     const date = dateValue(row.orderDate, blockDate);
     const withClock = /[T ]\d{1,2}:\d{2}/.test(row.orderDate);
-    const profit = row.amount - row.costAmount;
 
     const values: ExcelJS.CellValue[] = [
       escapeExcelFormulaPrefix(row.orderNo),
@@ -288,16 +302,16 @@ function writeDateBlock(
       escapeExcelFormulaPrefix(row.itemName),
       row.qty,
       "", // Unit Pengukuran — tidak tersedia
-      row.amount,
+      amount,
       // Add-on: informasi saja — row.amount SUDAH menyertakannya, jangan
       // dijumlahkan lagi (lihat komentar rumus di lib/olsera-sync.ts).
       // addonPrice per unit (lib/mongodb.ts) — total add-on baris = × qty.
-      (row.addonPrice ?? 0) * row.qty,
+      addon,
       0, // Komisi
-      row.costAmount,
+      costAmount,
       0, // Sudah termasuk Pajak
       "", // Nama Diskon — tidak tersedia
-      row.discount,
+      discount,
       { formula: `J${rowNumber}-M${rowNumber}`, result: profit },
     ];
     values.forEach((value, columnIndex) => {
@@ -319,21 +333,21 @@ function writeDateBlock(
   });
 
   // Baris total harian — biru, "Total - IDR" merge A:G, SUM otomatis.
-  const totalRow = firstDataRow + rows.length;
+  const totalRow = firstDataRow + roundedRows.length;
   const lastDataRow = totalRow - 1;
   ws.mergeCells(`A${totalRow}:G${totalRow}`);
   ws.getCell(`A${totalRow}`).value = "Total - IDR";
   const sum = (col: string) => ({ formula: `SUM(${col}${firstDataRow}:${col}${lastDataRow})` });
-  ws.getCell(`H${totalRow}`).value = { ...sum("H"), result: rows.reduce((x, r) => x + r.qty, 0) };
-  ws.getCell(`J${totalRow}`).value = { ...sum("J"), result: rows.reduce((x, r) => x + r.amount, 0) };
+  ws.getCell(`H${totalRow}`).value = { ...sum("H"), result: roundedRows.reduce((x, r) => x + r.row.qty, 0) };
+  ws.getCell(`J${totalRow}`).value = { ...sum("J"), result: roundedRows.reduce((x, r) => x + r.amount, 0) };
   // Add-on: total sesungguhnya (informasi saja) — tidak ikut dijumlahkan ke J.
   // addonPrice per unit (lib/mongodb.ts) — kontribusi tiap baris = × qty.
-  ws.getCell(`K${totalRow}`).value = { ...sum("K"), result: rows.reduce((x, r) => x + (r.addonPrice ?? 0) * r.qty, 0) };
+  ws.getCell(`K${totalRow}`).value = { ...sum("K"), result: roundedRows.reduce((x, r) => x + r.addon, 0) };
   ws.getCell(`L${totalRow}`).value = { ...sum("L"), result: 0 };
-  ws.getCell(`M${totalRow}`).value = { ...sum("M"), result: rows.reduce((x, r) => x + r.costAmount, 0) };
+  ws.getCell(`M${totalRow}`).value = { ...sum("M"), result: roundedRows.reduce((x, r) => x + r.costAmount, 0) };
   ws.getCell(`N${totalRow}`).value = { ...sum("N"), result: 0 };
-  ws.getCell(`P${totalRow}`).value = { ...sum("P"), result: rows.reduce((x, r) => x + r.discount, 0) };
-  ws.getCell(`Q${totalRow}`).value = { ...sum("Q"), result: rows.reduce((x, r) => x + (r.amount - r.costAmount), 0) };
+  ws.getCell(`P${totalRow}`).value = { ...sum("P"), result: roundedRows.reduce((x, r) => x + r.discount, 0) };
+  ws.getCell(`Q${totalRow}`).value = { ...sum("Q"), result: roundedRows.reduce((x, r) => x + r.profit, 0) };
   for (let column = 1; column <= 17; column++) {
     const cell = ws.getCell(totalRow, column);
     cell.fill = fill(TOTAL_BLUE);

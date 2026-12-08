@@ -104,8 +104,11 @@ function toSessionUser(user: {
 }
 
 export async function ensureDefaultAdmin() {
-  const email = (process.env.ADMIN_EMAIL || "admin@ayo.local").toLowerCase();
-  const password = process.env.ADMIN_PASSWORD || "ChangeMe123!";
+  const email = (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
+  const password = (process.env.ADMIN_PASSWORD || "").trim();
+  // Jangan pernah membuat akun bawaan dengan password hardcode di kode.
+  if (!email || !password || password === "ChangeMe123!") return;
+
   const db = await getDb();
   const users = db.collection<AuthUserDocument>("user");
   const existing = await users.findOne({ email });
@@ -118,19 +121,19 @@ export async function ensureDefaultAdmin() {
         name: "Administrator",
       },
     });
-  }
-
-  await users.updateOne(
-    { email },
-    {
-      $set: {
-        role: "user",
-        allowedModules: [...APP_MODULES],
-        emailVerified: true,
-        updatedAt: new Date(),
+    await users.updateOne(
+      { email },
+      {
+        $set: {
+          role: "user",
+          allowedModules: [...APP_MODULES],
+          emailVerified: true,
+          disabled: false,
+          updatedAt: new Date(),
+        },
       },
-    },
-  );
+    );
+  }
 }
 
 // Idempotent, mengikuti pola ensureDefaultAdmin. Dua tugas terpisah:

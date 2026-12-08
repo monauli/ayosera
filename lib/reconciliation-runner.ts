@@ -483,7 +483,6 @@ async function runWrite(input: RunnerInput, sourceContext: ReconciliationSourceC
               firstDetectedAt: record.firstDetectedAt,
               createdAt: record.createdAt,
               manualResolutionId: null,
-              occurrenceCount: 0,
             },
             $inc: { occurrenceCount: 1 },
           },

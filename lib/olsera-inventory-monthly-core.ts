@@ -782,7 +782,7 @@ export function aggregateDailySales(
   const { days, startDate, endDate } = monthDateRange(year, month);
   const result = new Map<string, DailySalesAggregate>();
   for (const movement of movements) {
-    if (movement.date < startDate || movement.date > endDate) continue;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(movement.date) || movement.date < startDate || movement.date > endDate) continue;
     const dayIndex = Number(movement.date.slice(8, 10)) - 1;
     if (dayIndex < 0 || dayIndex >= days) continue;
     const entry = result.get(movement.key) ?? { daily: new Array(days).fill(0), total: 0 };

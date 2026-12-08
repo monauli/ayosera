@@ -591,3 +591,17 @@ test("REGRESSION 20 Agustus (unifikasi resolver): export harian untuk MN/2428/26
   const walkIn = wb.getWorksheet("Walk In")!;
   assert.equal(revenueForBooking(walkIn, bookingId), 200000, "Revenue Venue di workbook export harus Rp200.000, sama dengan Transaksi AYO");
 });
+
+test("buildOmzetHarianWorkbook: Summary bulanan menolak booking lintas bulan dengan tanggal hari sama", async () => {
+  const novBooking = fakeBooking({ booking_id: "BK-NOV", date: "2026-11-15", field_name: "Court No 1", total_price: 250_000 });
+  const octLeak = fakeBooking({ booking_id: "BK-OCT", date: "2026-10-15", field_name: "Court No 1", total_price: 999_000 });
+  const bytes = await buildOmzetHarianWorkbook({
+    date: "2026-11-15",
+    venueName: "BC Padel Club",
+    dayBookings: [novBooking, octLeak],
+    monthBookings: [novBooking],
+  });
+  const ws = await loadFirstSheet(bytes);
+  // Baris 6 = tgl 1 -> tgl 15 = baris 20; Court 1 AYO = kolom B (2).
+  assert.equal(ws.getCell(20, 2).value, 250_000);
+});

@@ -339,3 +339,20 @@ test("matchSummaryRowToProduct: prefix-stripped hasil ambigu (>1 kandidat) tidak
   assert.equal(result.method, "ambiguous-name");
   assert.equal(result.product, null);
 });
+
+test("aggregateDailySales: mengabaikan movement lintas bulan dan tanggal non-ISO", () => {
+  const agg = aggregateDailySales(
+    [
+      { key: "p1", date: "2026-11-27", qtyChange: -3 },
+      { key: "p1", date: "2026-09-27", qtyChange: -10 },
+      { key: "p1", date: "2026-11-2", qtyChange: -5 },
+      { key: "p1", date: "2026-11-31", qtyChange: -2 },
+    ],
+    2026,
+    11,
+  );
+  const entry = agg.get("p1");
+  assert.ok(entry);
+  assert.equal(entry.daily[26], 3);
+  assert.equal(entry.total, 3);
+});

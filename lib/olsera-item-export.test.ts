@@ -99,3 +99,37 @@ test("export Rincian Penjualan: customerId kosong tidak menghasilkan teks aneh",
   const dataRow = ws.getRow(5);
   assert.equal(dataRow.getCell("E").value, "");
 });
+
+test("export Rincian Penjualan: pembulatan per baris menjaga konsistensi Modal Produk, Laba, dan total tanpa selisih Rp1", async () => {
+  const ws = await readSheet([
+    row({ orderNo: "G1", itemName: "Overgrip A", amount: 30000, costAmount: 13541.6667 }),
+    row({ orderNo: "G2", itemName: "Overgrip B", amount: 25000, costAmount: 9166.6667 }),
+  ]);
+  const row1 = ws.getRow(5);
+  const row2 = ws.getRow(6);
+  const totalRow = ws.getRow(7);
+
+  assert.equal(row1.getCell("M").value, 13542);
+  assert.equal(row2.getCell("M").value, 9167);
+  assert.equal((row1.getCell("O").value as { result?: number }).result, 16458);
+  assert.equal((row2.getCell("O").value as { result?: number }).result, 15833);
+  assert.equal((totalRow.getCell("M").value as { result?: number }).result, 22709);
+  assert.equal((totalRow.getCell("O").value as { result?: number }).result, 32291);
+  assert.match(String(ws.getCell("F2").value), /22[.,]709/);
+  assert.match(String(ws.getCell("J2").value), /32[.,]291/);
+});
+
+test("export Rincian Penjualan: satu pesanan dengan banyak item pecahan (multi-item Grip) tetap cocok Rp0 dengan Export Kategori", async () => {
+  const ws = await readSheet([
+    row({ orderNo: "G-MULTI", itemName: "Overgrip A", amount: 30000, costAmount: 13541.6667 }),
+    row({ orderNo: "G-MULTI", itemName: "Overgrip B", amount: 25000, costAmount: 9166.6667 }),
+  ]);
+  const orderRow = ws.getRow(5);
+  const totalRow = ws.getRow(6);
+
+  assert.equal(orderRow.getCell("I").value, 55000);
+  assert.equal(orderRow.getCell("M").value, 22709);
+  assert.equal((orderRow.getCell("O").value as { result?: number }).result, 32291);
+  assert.equal((totalRow.getCell("M").value as { result?: number }).result, 22709);
+  assert.equal((totalRow.getCell("O").value as { result?: number }).result, 32291);
+});

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createAyoReservation } from "@/lib/ayo";
-import { requireUser } from "@/lib/auth";
+import { requireModule } from "@/lib/auth";
 import { normalizeBooking } from "@/lib/booking-mapper";
 import { collections, withMongo } from "@/lib/mongodb";
 
@@ -25,7 +25,7 @@ export async function POST(request: Request) {
   const startedAt = new Date();
 
   try {
-    await requireUser();
+    await requireModule("transaksi");
 
     const body = reservationSchema.parse(await request.json());
     const response = await createAyoReservation({
@@ -61,6 +61,12 @@ export async function POST(request: Request) {
       message: response.message || "Reservation created",
     });
   } catch (error) {
+    // Jangan mencemari Connection Health (sync_logs) untuk penolakan auth (401/403) atau payload tidak valid (400).
+    if (error instanceof Response) return error;
+    if (error instanceof z.ZodError) {
+      return NextResponse.json({ error: "Invalid reservation payload" }, { status: 400 });
+    }
+
     await withMongo(async () => {
       const { syncLogs } = await collections();
       await syncLogs.insertOne({
@@ -72,11 +78,6 @@ export async function POST(request: Request) {
         finishedAt: new Date(),
       });
     }).catch(() => undefined);
-
-    if (error instanceof Response) return error;
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: "Invalid reservation payload" }, { status: 400 });
-    }
 
     console.error(error);
     return NextResponse.json({ error: "Unable to create reservation" }, { status: 500 });

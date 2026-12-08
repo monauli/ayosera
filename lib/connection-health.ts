@@ -59,6 +59,15 @@ export function classifyConnectionIssue(errorMessage: string | null | undefined)
   return "DATA_TIDAK_VALID";
 }
 
+/** Ambang batas jadwal dianggap mati/macet bila tidak ada sync sukses melewati jendela wajar. */
+export const MODULE_STALE_THRESHOLD_MS: Record<ModuleHealth["module"], number> = {
+  "ayo-booking": 48 * 3_600_000,
+  "ayo-payment-events": 48 * 3_600_000,
+  "olsera-sales": 48 * 3_600_000,
+  "olsera-inventory": 48 * 3_600_000,
+  "olsera-financial": 7 * 24 * 3_600_000,
+};
+
 export function buildModuleHealth(
   module: ModuleHealth["module"],
   label: string,
@@ -67,9 +76,10 @@ export function buildModuleHealth(
     lastAttemptAt: Date | null;
     lastError: string | null;
     now: Date;
+    skipStaleCheck?: boolean;
   },
 ): ModuleHealth {
-  const { lastSuccessfulSyncAt, lastAttemptAt, lastError, now } = params;
+  const { lastSuccessfulSyncAt, lastAttemptAt, lastError, now, skipStaleCheck = false } = params;
   const hasAnyEvidence = Boolean(lastSuccessfulSyncAt || lastAttemptAt || lastError);
   if (!hasAnyEvidence) {
     return {
@@ -90,16 +100,31 @@ export function buildModuleHealth(
     Boolean(lastError) && (!lastSuccessfulSyncAt || !lastAttemptAt || lastAttemptAt.getTime() >= lastSuccessfulSyncAt.getTime());
 
   const issue = lastAttemptIsFailure ? classifyConnectionIssue(lastError) : null;
-  const status: ConnectionStatus = lastAttemptIsFailure ? "BERMASALAH" : "TERHUBUNG";
+  let status: ConnectionStatus = lastAttemptIsFailure ? "BERMASALAH" : "TERHUBUNG";
+  let effectiveIssue = issue;
+  let effectiveError = lastAttemptIsFailure ? lastError : null;
+
+  // Deteksi jadwal mati total (stale): jika modul pernah sukses tetapi tidak ada
+  // sync sukses baru melewati ambang batas, jangan biarkan tampil hijau palsu.
+  if (status === "TERHUBUNG" && !skipStaleCheck && lastSuccessfulSyncAt) {
+    const staleThresholdMs = MODULE_STALE_THRESHOLD_MS[module];
+    const ageMs = now.getTime() - lastSuccessfulSyncAt.getTime();
+    if (ageMs > staleThresholdMs) {
+      const thresholdHours = Math.floor(staleThresholdMs / 3_600_000);
+      status = "BERMASALAH";
+      effectiveIssue = "SINKRONISASI_MACET";
+      effectiveError = `Belum ada sinkronisasi sukses selama >${thresholdHours} jam (terakhir sukses ${lastSuccessfulSyncAt.toISOString()}). Periksa jadwal cron.`;
+    }
+  }
 
   return {
     module,
     label,
     status,
-    issue,
+    issue: effectiveIssue,
     lastSuccessfulSyncAt: lastSuccessfulSyncAt?.toISOString() ?? null,
     lastAttemptAt: lastAttemptAt?.toISOString() ?? null,
-    lastError: lastAttemptIsFailure ? lastError : null,
+    lastError: effectiveError,
     checkedAt: now.toISOString(),
   };
 }
@@ -168,16 +193,45 @@ export async function getOlseraInventoryHealth(now = new Date()): Promise<Module
 
 export async function getOlseraFinancialHealth(now = new Date()): Promise<ModuleHealth> {
   return withMongo(async () => {
-    const { olseraFinancialSyncLogs } = await collections();
-    const [lastLog, lastSuccess] = await Promise.all([
+    const { olseraFinancialSyncLogs, olseraFinancialCronInvocations } = await collections();
+    const [lastLog, lastSuccess, lastInvocation] = await Promise.all([
       olseraFinancialSyncLogs.find().sort({ startedAt: -1 }).limit(1).next(),
       olseraFinancialSyncLogs.find({ status: "success" }).sort({ startedAt: -1 }).limit(1).next(),
+      olseraFinancialCronInvocations?.find ? olseraFinancialCronInvocations.find().sort({ startedAt: -1 }).limit(1).next() : Promise.resolve(null),
     ]);
+
+    const lastSuccessAt = lastSuccess?.completedAt ?? lastSuccess?.startedAt ?? null;
+    let lastAttemptAt = lastLog?.startedAt ?? null;
+    let lastError = lastLog?.errorMessage ?? null;
+
+    // Cek juga log panggilan cron agar penolakan akses di tahap awal (mis. 401
+    // sebelum dokumen sync log sempat diperbarui) tetap terdeteksi sebagai BERMASALAH.
+    if (lastInvocation && (!lastAttemptAt || lastInvocation.startedAt.getTime() >= lastAttemptAt.getTime())) {
+      const invCode = String(lastInvocation.safeErrorCode ?? "");
+      const invStatus = String(lastInvocation.status ?? "");
+      const isAuthFailure = invCode === "AUTH" || invStatus === "connection-expired";
+      const isOtherFailure = invCode === "ERROR" || invCode === "TIMEOUT" || invCode === "UNKNOWN" || invStatus === "step-failed";
+      if (isAuthFailure || isOtherFailure) {
+        lastAttemptAt = lastInvocation.startedAt;
+        lastError = isAuthFailure
+          ? "HTTP 401 — Akses laporan keuangan Olsera ditolak atau kedaluwarsa."
+          : invCode === "TIMEOUT"
+            ? "Timeout saat menjalankan cron laporan keuangan Olsera."
+            : `Cron laporan keuangan gagal (${invStatus || invCode}).`;
+      }
+    }
+
+    const activeRunningProgress = Boolean(
+      lastLog &&
+      lastLog.status === "running" &&
+      !isFinancialSyncRunStale({ ...lastLog, finalized: lastLog.finalized ?? false }, now),
+    );
     const health = buildModuleHealth("olsera-financial", "Olsera Financial", {
-      lastSuccessfulSyncAt: lastSuccess?.completedAt ?? lastSuccess?.startedAt ?? null,
-      lastAttemptAt: lastLog?.startedAt ?? null,
-      lastError: lastLog?.errorMessage ?? null,
+      lastSuccessfulSyncAt: lastSuccessAt,
+      lastAttemptAt,
+      lastError,
       now,
+      skipStaleCheck: activeRunningProgress,
     });
     // Insiden Agustus 2026: run yang macet berjam-jam tanpa progres tetap TERHUBUNG
     // di sini karena tidak pernah tercatat lastError eksplisit. isFinancialSyncRunStale

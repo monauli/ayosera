@@ -7,6 +7,7 @@ import { ayoBacklogDates } from "@/lib/backlog-sync";
 import { collections, withMongo } from "@/lib/mongodb";
 import { currentStoreId } from "@/lib/olsera-store-id";
 import { getOmzetPeriodLock } from "@/lib/reconciliation-omzet-period-lock";
+import { notifyOperationalAlertSafe } from "@/lib/alert-notifier";
 
 export const runtime = "nodejs";
 // Vercel Hobby membatasi durasi function hingga 60 detik, jadi cron menarik
@@ -66,8 +67,18 @@ export async function GET(request: Request) {
 
   const now = new Date();
   const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-  const start_date = formatJakartaDate(yesterday);
+  const yesterdayDate = formatJakartaDate(yesterday);
   const end_date = formatJakartaDate(now);
+
+  // Pada pergantian bulan (tanggal 1), pastikan data "kemarin" yang termasuk
+  // periode terkunci tidak ditulis ulang.
+  let start_date = yesterdayDate;
+  if (yesterdayDate.slice(0, 7) !== end_date.slice(0, 7)) {
+    const yesterdayLocked = await getOmzetPeriodLock(currentStoreId(), yesterdayDate.slice(0, 7))
+      .then((lock) => lock?.status === "locked")
+      .catch(() => false);
+    if (yesterdayLocked) start_date = end_date;
+  }
 
   try {
     const result = await syncProductionListBookings({
@@ -80,20 +91,45 @@ export async function GET(request: Request) {
     const backlog = await syncAyoBacklog(end_date).catch((error) => ({ error: error instanceof Error ? error.message : "failed" }));
     const paymentEvents = await maybeSyncAyoPaymentEvents().catch((error) => ({ skipped: false, reason: "failed", error: error instanceof Error ? error.message.replace(/AYO_MOBILE_TOKEN\s*[=:]\s*[^\s&]+/gi, "AYO_MOBILE_TOKEN=[redacted]") : "failed" }));
 
-    return NextResponse.json({
-      success: true,
-      mode: "cron",
-      message: result.message || "Cron sync completed",
-      range: { start_date, end_date },
-      inserted: result.inserted,
-      updated: result.updated,
-      total: result.total_received,
-      details: result,
-      backlog,
-      paymentEvents,
-    });
+    const primaryFailed = result.error > 0;
+    const paymentFailed = "reason" in paymentEvents && paymentEvents.reason === "failed";
+    const overallSuccess = !primaryFailed && !paymentFailed;
+
+    if (!overallSuccess) {
+      const reasons: string[] = [];
+      if (primaryFailed) reasons.push(`Booking AYO error (${result.error} hari gagal)`);
+      if (paymentFailed) reasons.push("Payment Events AYO gagal");
+      notifyOperationalAlertSafe({
+        key: "cron-failed:ayo-sync",
+        severity: primaryFailed ? "critical" : "warning",
+        title: "Cron Sinkronisasi AYO bermasalah",
+        message: `${reasons.join("; ")} pada rentang ${start_date} s/d ${end_date}.`,
+      });
+    }
+
+    return NextResponse.json(
+      {
+        success: overallSuccess,
+        mode: "cron",
+        message: result.message || (overallSuccess ? "Cron sync completed" : "Cron sync completed with errors"),
+        range: { start_date, end_date },
+        inserted: result.inserted,
+        updated: result.updated,
+        total: result.total_received,
+        details: result,
+        backlog,
+        paymentEvents,
+      },
+      { status: overallSuccess ? 200 : 502 },
+    );
   } catch (error) {
     await logSyncFailure({ type: "scheduled", startedAt, error });
+    notifyOperationalAlertSafe({
+      key: "cron-failed:ayo-sync:exception",
+      severity: "critical",
+      title: "Cron Sinkronisasi AYO gagal total",
+      message: error instanceof Error ? error.message : "Scheduled sync failed",
+    });
     console.error("[cron:sync] failed", error);
     return NextResponse.json(
       { success: false, mode: "cron", message: "Scheduled sync failed" },

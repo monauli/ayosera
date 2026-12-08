@@ -104,3 +104,28 @@ test("export Kategori: negative number tetap number, bukan teks", async () => {
   assert.equal(profitCell.result, -7000);
   assert.equal(typeof profitCell.result, "number");
 });
+
+test("export Kategori: pembulatan per baris menghilangkan selisih Rp1 pada Modal Produk dan Laba (kasus Grip Ribka)", async () => {
+  const ws = await readCategorySheet([
+    row({ orderNo: "G1", itemName: "Overgrip A", category: "GRIP", amount: 30000, costAmount: 13541.6667 }),
+    row({ orderNo: "G2", itemName: "Overgrip B", category: "GRIP", amount: 25000, costAmount: 9166.6667 }),
+  ]);
+  const row1 = ws.getRow(3);
+  const row2 = ws.getRow(4);
+  const totalRow = ws.getRow(5);
+
+  assert.equal(row1.getCell(13).value, 13542);
+  assert.equal(row2.getCell(13).value, 9167);
+  assert.equal((row1.getCell(17).value as { result?: number }).result, 16458);
+  assert.equal((row2.getCell(17).value as { result?: number }).result, 15833);
+
+  const totalAmount = totalRow.getCell(10).value as { formula?: string; result?: number };
+  const totalCost = totalRow.getCell(13).value as { formula?: string; result?: number };
+  const totalProfit = totalRow.getCell(17).value as { formula?: string; result?: number };
+  assert.equal(totalAmount.result, 55000);
+  assert.equal(totalCost.formula, "SUM(M3:M4)");
+  assert.equal(totalCost.result, 22709);
+  assert.equal(totalProfit.formula, "SUM(Q3:Q4)");
+  assert.equal(totalProfit.result, 32291);
+  assert.equal(totalAmount.result! - totalCost.result!, totalProfit.result);
+});

@@ -4,10 +4,12 @@ import { compareAyoGap, type AyoGapSource, type AyoGapStatus, type GapComparison
 import { fetchAyoBookingsByDateRange } from "@/lib/ayo";
 import { normalizeBooking } from "@/lib/booking-mapper";
 import { fetchAyoPaymentEvents, paymentEventIdentity } from "@/lib/ayo-payment-events";
+import { readActiveStagedPaymentEvents } from "@/lib/ayo-payment-event-staging";
 import { fetchOlseraSalesAuditSource, OlseraSalesAuditSourceError } from "@/lib/olsera-sync";
 import { compareOlseraSalesGap, type OlseraAuditItem, type OlseraAuditOrder } from "@/lib/olsera-sales-gap";
 import { collections, getDb } from "@/lib/mongodb";
 import { integrationTokenHealth, classifyAyoMobileToken } from "@/lib/private-integration-monitor";
+import { getActiveOlseraFinancialToken } from "@/lib/olsera-financial-token";
 import { getConnectionHealthSummary } from "@/lib/connection-health";
 import { requireModule } from "@/lib/auth";
 import { NO_CACHE_HEADERS } from "@/lib/no-cache";
@@ -207,7 +209,22 @@ async function loadRows(source: AyoGapSource, startDate: string, endDate: string
     return { sourceRows: api.data.map(normalizeBooking), localRows: await dbCollections.bookings.find({ date: { $gte: startDate, $lte: endDate } }).toArray() };
   }
   const api = await fetchAyoPaymentEvents(startDate, endDate);
-  return { sourceRows: api.events, localRows: await dbCollections.ayoPaymentEvents.find({ date: { $gte: startDate, $lte: endDate } }).toArray() };
+  const staged =
+    dbCollections.ayoPaymentEventStagingRuns &&
+    dbCollections.ayoPaymentEventStagingEvents &&
+    dbCollections.ayoPaymentEventActivation
+      ? await readActiveStagedPaymentEvents(startDate, endDate, {
+          runs: dbCollections.ayoPaymentEventStagingRuns,
+          events: dbCollections.ayoPaymentEventStagingEvents,
+          activation: dbCollections.ayoPaymentEventActivation,
+        })
+      : null;
+  const localRows = staged
+    ? staged.events
+    : await dbCollections.ayoPaymentEvents
+        .find({ eventDate: { $gte: new Date(`${startDate}T00:00:00.000Z`), $lte: new Date(`${endDate}T23:59:59.999Z`) } })
+        .toArray();
+  return { sourceRows: api.events, localRows };
 }
 
 function identity(source: AyoGapSource, row: GapRow) {
@@ -252,11 +269,40 @@ async function repair(source: AyoGapSource, startDate: string, endDate: string, 
     const auditedRows = stored.missingIdentities.map((key) => byIdentity.get(key)).filter((row): row is GapRow => Boolean(row));
     if (auditedRows.length !== stored.missingIdentities.length) throw new Error("SOURCE_INCOMPLETE");
     const rows = auditedRows.filter((row) => !localIdentities.has(identity(source, row)));
-    if (source === "ayo-booking") {
-      await (await collections()).bookings.bulkWrite(rows.map((row) => ({ updateOne: { filter: { booking_id: (row as { booking_id: string }).booking_id }, update: { $setOnInsert: row }, upsert: true } })));
-    } else {
-      const events = rows as Awaited<ReturnType<typeof fetchAyoPaymentEvents>>["events"];
-      await (await collections()).ayoPaymentEvents.bulkWrite(events.map((event) => ({ updateOne: { filter: { _id: event._id }, update: { $setOnInsert: event }, upsert: true } })));
+    if (rows.length > 0) {
+      const dbCollections = await collections();
+      if (source === "ayo-booking") {
+        await dbCollections.bookings.bulkWrite(rows.map((row) => ({ updateOne: { filter: { booking_id: (row as { booking_id: string }).booking_id }, update: { $setOnInsert: row }, upsert: true } })));
+      } else {
+        const events = rows as Awaited<ReturnType<typeof fetchAyoPaymentEvents>>["events"];
+        const activePointer = dbCollections.ayoPaymentEventActivation
+          ? await dbCollections.ayoPaymentEventActivation.findOne({ _id: "ayo-payment-events-active" })
+          : null;
+        if (activePointer?.activeRunId && dbCollections.ayoPaymentEventStagingEvents) {
+          const fetchedAt = new Date();
+          await dbCollections.ayoPaymentEventStagingEvents.bulkWrite(
+            events.map((event) => ({
+              updateOne: {
+                filter: { _id: `ayo-sync:rolling:${event._id}` },
+                update: {
+                  $setOnInsert: {
+                    ...event,
+                    _id: `ayo-sync:rolling:${event._id}`,
+                    runId: "ayo-sync:rolling",
+                    period: event.eventDate.toISOString().slice(0, 7),
+                    eventIdentity: event.identity,
+                    payload: event,
+                    fetchedAt,
+                  },
+                },
+                upsert: true,
+              },
+            })),
+          );
+        } else {
+          await dbCollections.ayoPaymentEvents.bulkWrite(events.map((event) => ({ updateOne: { filter: { _id: event._id }, update: { $setOnInsert: event }, upsert: true } })));
+        }
+      }
     }
     const after = await runAyoGapAudit(source, startDate, endDate, actor, false);
     const result: AuditResult = after.status === "SYNCED" && after.missingLocalCount === 0 ? { ...after, status: "REPAIRED", repaired: rows.length } : after;
@@ -300,7 +346,10 @@ async function repairOlsera(startDate: string, endDate: string, actor: string): 
     const localIds = new Set(localDocs.map((row) => String(row._id))); const sourceById = new Map(source.items.map((row) => [row.identity, row]));
     const rows = stored.missingItemIdentities.map((id) => sourceById.get(id)).filter((row): row is typeof source.items[number] => Boolean(row));
     if (rows.length !== stored.missingItemIdentities.length) throw new Error("SOURCE_INCOMPLETE");
-    await (await collections()).olseraOrderItems.bulkWrite(rows.filter((row) => !localIds.has(row.identity)).map((row) => ({ updateOne: { filter: { _id: Number(row.identity) }, update: { $setOnInsert: { _id: Number(row.identity), date: row.date, orderNo: row.orderIdentity, orderDate: row.date, customerId: null, customerName: null, tableNo: null, salesByName: null, itemName: String(row.raw.product_variant_name ?? row.raw.product_name ?? ""), qty: row.qty, amount: row.amount, costAmount: Number(row.raw.cost_amount ?? 0), discount: Number(row.raw.discount ?? 0), productId: row.productId, variantId: row.variantId, sku: row.sku, raw: row.raw, syncedAt: new Date() } }, upsert: true } })));
+    const toInsert = rows.filter((row) => !localIds.has(row.identity));
+    if (toInsert.length > 0) {
+      await (await collections()).olseraOrderItems.bulkWrite(toInsert.map((row) => ({ updateOne: { filter: { _id: Number(row.identity) }, update: { $setOnInsert: { _id: Number(row.identity), date: row.date, orderNo: row.orderIdentity, orderDate: row.date, customerId: null, customerName: null, tableNo: null, salesByName: null, itemName: String(row.raw.product_variant_name ?? row.raw.product_name ?? ""), qty: row.qty, amount: row.amount, costAmount: Number(row.raw.cost_amount ?? 0), discount: Number(row.raw.discount ?? 0), productId: row.productId, variantId: row.variantId, sku: row.sku, raw: row.raw, syncedAt: new Date() } }, upsert: true } })));
+    }
     const after = await runOlseraGapAudit(startDate, endDate, actor); return after.status === "SYNCED" ? { ...after, status: "REPAIRED", repaired: rows.length } : after;
   } finally { await release(); }
 }
@@ -319,8 +368,23 @@ export async function GET() {
     });
     // Kesehatan koneksi (Phase 3D.1): dibaca dari log/checkpoint sync existing per modul,
     // tidak memanggil AYO/Olsera hanya untuk cek koneksi.
-    const connectionHealth = await getConnectionHealthSummary();
-    return NextResponse.json({ enabled: true, tokenHealth: integrationTokenHealth(), ayoMobileToken, connectionHealth }, { headers: NO_CACHE_HEADERS });
+    const [connectionHealth, activeOlsera] = await Promise.all([
+      getConnectionHealthSummary(),
+      getActiveOlseraFinancialToken({ allowAutoRenew: false }).catch(() => null),
+    ]);
+    const finHealth = connectionHealth.olsera.financial;
+    const finAttemptAt = finHealth.lastAttemptAt ? new Date(finHealth.lastAttemptAt).getTime() : 0;
+    const renewedAfterFailure = Boolean(activeOlsera?.renewedAt && activeOlsera.renewedAt.getTime() > finAttemptAt);
+    const olseraLastError =
+      !renewedAfterFailure && finHealth.status === "BERMASALAH" && finHealth.issue === "AKSES_API_BERMASALAH"
+        ? (finHealth.lastError ?? "401 Unauthorized")
+        : null;
+    const tokenHealth = integrationTokenHealth(new Date(), {
+      olseraToken: activeOlsera?.token ?? process.env.OLSERA_INTERNAL_TOKEN,
+      olseraLastSuccess: finHealth.lastSuccessfulSyncAt ? new Date(finHealth.lastSuccessfulSyncAt) : null,
+      olseraLastError,
+    });
+    return NextResponse.json({ enabled: true, tokenHealth, ayoMobileToken, connectionHealth }, { headers: NO_CACHE_HEADERS });
   } catch (error) {
     if (error instanceof Response) return error;
     return NextResponse.json({ error: "Gagal memuat monitoring integritas." }, { status: 500 });

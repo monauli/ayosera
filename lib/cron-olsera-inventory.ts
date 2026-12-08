@@ -22,6 +22,20 @@ import { acquireOlseraSyncLock, releaseOlseraSyncLock } from "@/lib/olsera-cron-
 import { isDatabaseTimeoutError, withDatabaseRetry } from "@/lib/mongodb-errors";
 import { shouldStopCronLoop, type CronLoopStopReason } from "@/lib/olsera-inventory-core";
 import { runFebruaryHistoricalMigration } from "@/lib/february-historical-migration";
+import { notifyOperationalAlertSafe } from "@/lib/alert-notifier";
+
+async function prewarmCurrentMonthlyInventorySnapshot(): Promise<void> {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Jakarta", year: "numeric", month: "numeric" }).formatToParts(new Date());
+    const year = Number(parts.find((p) => p.type === "year")?.value);
+    const month = Number(parts.find((p) => p.type === "month")?.value);
+    if (!Number.isInteger(year) || !Number.isInteger(month)) return;
+    const { ensureMonthlySnapshotChain } = await import("@/lib/olsera-inventory-monthly-snapshot-store");
+    await ensureMonthlySnapshotChain({ year, month });
+  } catch {
+    // Non-fatal: laporan bulanan tetap bisa disusun on-demand jika prewarm dilewati.
+  }
+}
 
 // HARUS <= maxDuration route (app/api/cron/olsera/inventory/route.ts) — loop
 // berhenti memulai step BARU jauh sebelum Vercel mematikan function, supaya
@@ -115,6 +129,12 @@ export async function runOlseraInventoryCron(authHeader: string | null): Promise
 
     if (stepError) {
       console.error(`[cron:olsera:inventory] runId=${runId} step gagal setelah ${iterations} iterasi: ${stepError}`);
+      notifyOperationalAlertSafe({
+        key: "cron-failed:olsera-inventory:step-failed",
+        severity: "warning",
+        title: "Cron Inventori Olsera gagal",
+        message: `Berhenti di fase ${latestRun.phase} setelah ${iterations} langkah.`,
+      });
       return {
         status: 200,
         body: {
@@ -140,6 +160,12 @@ export async function runOlseraInventoryCron(authHeader: string | null): Promise
     // lib/olsera-inventory.ts stepInventorySync).
     const finished = latestRun.phase === "done";
     const continuation: "none" | CronLoopStopReason = finished ? "none" : (stopReason ?? "deadline");
+
+    // Pre-warm ringkasan stok bulanan bulan berjalan begitu sync harian tuntas sukses,
+    // selama masih ada waktu aman tersisa sebelum batas durasi invocation.
+    if (finished && latestRun.status === "success" && deadlineMs - Date.now() > 15_000) {
+      await prewarmCurrentMonthlyInventorySnapshot();
+    }
 
     return {
       status: 200,
@@ -173,6 +199,12 @@ export async function runOlseraInventoryCron(authHeader: string | null): Promise
       return { status: 504, body: { status: "timeout", module: "inventory", runId, safeErrorCode: "mongodb-timeout" } };
     }
     console.error(`[cron:olsera:inventory] runId=${runId} gagal`, error instanceof Error ? error.message : error);
+    notifyOperationalAlertSafe({
+      key: "cron-failed:olsera-inventory:upstream-error",
+      severity: "warning",
+      title: "Cron Inventori Olsera gagal",
+      message: error instanceof Error ? error.message : "Galat tak terduga saat sync inventori.",
+    });
     return {
       status: 200,
       body: { success: false, mode: "cron", module: "inventory", runId, status: "failed", safeErrorCode: "upstream-error" },

@@ -174,8 +174,10 @@ export async function fetchAyoPaymentEvents(startDate: string, endDate: string, 
   for (let page = 0; page < MAX_PAGES; page += 1) {
     if (seenOffsets.has(startFrom)) throw new AyoPaymentEventsError("PAGINATION_GUARD", "Pagination AYO mengulang offset.");
     seenOffsets.add(startFrom);
-    const params = new URLSearchParams({ url_path: "home/2428/report-transactions", mobile_token: token, start_from: String(startFrom), limit: String(limit), is_include_total_transaction: "true", start_date: startDate, end_date: endDate });
-    for (const sport of ["12", "15"]) params.append("sport_ids[]", sport);
+    const urlPath = (process.env.AYO_REPORT_URL_PATH || "home/2428/report-transactions").trim();
+    const sportIds = (process.env.AYO_REPORT_SPORT_IDS || "12,15").split(",").map((s) => s.trim()).filter(Boolean);
+    const params = new URLSearchParams({ url_path: urlPath, mobile_token: token, start_from: String(startFrom), limit: String(limit), is_include_total_transaction: "true", start_date: startDate, end_date: endDate });
+    for (const sport of sportIds.length ? sportIds : ["12", "15"]) params.append("sport_ids[]", sport);
     for (const type of ["via_ayo", "payment_link", "manual"]) params.append("type_transactions[]", type);
     let response: Response;
     try {

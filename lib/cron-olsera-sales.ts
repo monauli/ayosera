@@ -10,6 +10,20 @@ import { acquireOlseraSyncLock, releaseOlseraSyncLock } from "@/lib/olsera-cron-
 import { isDatabaseTimeoutError, withDatabaseRetry } from "@/lib/mongodb-errors";
 import { collections, withMongo } from "@/lib/mongodb";
 import { auditOlseraBacklog } from "@/lib/olsera-backlog-audit";
+import { notifyOperationalAlertSafe } from "@/lib/alert-notifier";
+
+async function isPeriodLockedSafely(period: string): Promise<boolean> {
+  try {
+    const [{ currentStoreId }, { getOmzetPeriodLock }] = await Promise.all([
+      import("@/lib/olsera-store-id"),
+      import("@/lib/reconciliation-omzet-period-lock"),
+    ]);
+    const lock = await getOmzetPeriodLock(currentStoreId(), period);
+    return lock?.status === "locked";
+  } catch {
+    return false;
+  }
+}
 
 function previousJakartaDate(date: string) {
   const value = new Date(`${date}T00:00:00Z`);
@@ -83,22 +97,25 @@ export async function runOlseraSalesCron(authHeader: string | null): Promise<Cro
     });
     let yesterdayResult: Awaited<ReturnType<typeof auditAndSyncOlseraDay>> | null = null;
     if (shouldAuditYesterday) {
-      try {
-        yesterdayResult = await auditAndSyncOlseraDay(yesterday);
-        if (yesterdayResult.action !== "failed") {
-          await withMongo(async () => {
-            const { olseraSyncState } = await collections();
-            await olseraSyncState.updateOne(
-              { _id: "olsera" },
-              { $set: { lastDailyAuditDate: yesterday, updatedAt: new Date() } },
-              { upsert: true },
-            );
-          });
-        } else {
-          console.warn(`[cron:olsera:sales] audit H-1 gagal date=${yesterday} — sync hari ini tetap sukses`, yesterdayResult.errorMessage ?? "unknown error");
+      const yesterdayPeriodLocked = yesterday.slice(0, 7) !== start_date.slice(0, 7) && (await isPeriodLockedSafely(yesterday.slice(0, 7)));
+      if (!yesterdayPeriodLocked) {
+        try {
+          yesterdayResult = await auditAndSyncOlseraDay(yesterday);
+          if (yesterdayResult.action !== "failed") {
+            await withMongo(async () => {
+              const { olseraSyncState } = await collections();
+              await olseraSyncState.updateOne(
+                { _id: "olsera" },
+                { $set: { lastDailyAuditDate: yesterday, updatedAt: new Date() } },
+                { upsert: true },
+              );
+            });
+          } else {
+            console.warn(`[cron:olsera:sales] audit H-1 gagal date=${yesterday} — sync hari ini tetap sukses`, yesterdayResult.errorMessage ?? "unknown error");
+          }
+        } catch (error) {
+          console.warn(`[cron:olsera:sales] audit H-1 error date=${yesterday} — sync hari ini tetap sukses`, error);
         }
-      } catch (error) {
-        console.warn(`[cron:olsera:sales] audit H-1 error date=${yesterday} — sync hari ini tetap sukses`, error);
       }
     }
 
@@ -112,6 +129,14 @@ export async function runOlseraSalesCron(authHeader: string | null): Promise<Cro
 
     const failed = result.action === "failed";
     const safeErrorCode = failed && result.errorMessage ? classifySalesError(result.errorMessage) : null;
+    if (failed) {
+      notifyOperationalAlertSafe({
+        key: `cron-failed:olsera-sales:${safeErrorCode ?? "failed"}`,
+        severity: safeErrorCode === "connection-expired" ? "critical" : "warning",
+        title: "Cron Penjualan Olsera gagal",
+        message: `Sync penjualan tanggal ${start_date} gagal (${safeErrorCode ?? "upstream-error"}).`,
+      });
+    }
     console.log(
       `[cron:olsera:sales] runId=${runId} finishedAt=${new Date().toISOString()} action=${result.action} expected=${result.expectedOrderCount} processedCount=${result.processedOrderCount} reason=${result.reason ?? "-"}`,
     );
@@ -141,6 +166,12 @@ export async function runOlseraSalesCron(authHeader: string | null): Promise<Cro
     const message = error instanceof Error ? error.message : "Scheduled Olsera sales sync failed";
     const safeErrorCode = classifySalesError(message);
     console.error(`[cron:olsera:sales] runId=${runId} safeErrorCode=${safeErrorCode}`);
+    notifyOperationalAlertSafe({
+      key: `cron-failed:olsera-sales:${safeErrorCode}`,
+      severity: safeErrorCode === "connection-expired" ? "critical" : "warning",
+      title: "Cron Penjualan Olsera gagal",
+      message: safeErrorCode === "connection-expired" ? "Akses Open API Olsera ditolak." : "Terjadi galat saat sync penjualan Olsera.",
+    });
     return {
       status: 200,
       body: {

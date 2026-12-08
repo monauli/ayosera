@@ -32,6 +32,14 @@ const MONTHS_ID_UPPER = [
 const COLUMN_WIDTHS = [11.53125, 22.9296875, 12.53125, 18.19921875, 16.06640625, 17.265625];
 const HEADERS = ["Tanggal", "Penjualan Labers", "Add On", "Total Penjualan Labers", "Padel (17,5%)", "Labers (82,5%)"];
 
+const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+export function labersMonthDayIndex(date: string, month: string, dayCount: number): number {
+  if (!ISO_DATE_PATTERN.test(date) || date.slice(0, 7) !== month) return -1;
+  const index = Number(date.slice(8, 10)) - 1;
+  return Number.isInteger(index) && index >= 0 && index < dayCount ? index : -1;
+}
+
 export function daysInMonth(month: string): number {
   const [year, mon] = month.split("-").map(Number);
   return new Date(year, mon, 0).getDate();
@@ -112,7 +120,6 @@ export async function loadLabersSharingRows(month: string): Promise<LabersSharin
 
   const totalWithAddon = new Array<number>(dayCount).fill(0);
   const addOnSum = new Array<number>(dayCount).fill(0);
-  const dayIndex = (date: string) => Number(date.slice(8, 10)) - 1;
 
   const resolverCtx = items.length ? (await loadResolverContext()).ctx : null;
   let hasLabers = false;
@@ -120,8 +127,8 @@ export async function loadLabersSharingRows(month: string): Promise<LabersSharin
     for (const item of items) {
       const category = resolveStoredItemCategory(item, resolverCtx);
       if (category !== CATEGORY) continue;
-      const idx = dayIndex(item.date);
-      if (idx < 0 || idx >= dayCount) continue;
+      const idx = labersMonthDayIndex(item.date, month, dayCount);
+      if (idx < 0) continue;
       totalWithAddon[idx] += item.amount;
       // addonPrice tersimpan per unit (lib/mongodb.ts) — kontribusi add-on
       // pada baris ini ke total transaksi adalah addonPrice × qty (divalidasi
