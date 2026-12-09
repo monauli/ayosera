@@ -45,6 +45,16 @@ test("security: webhook AYO memiliki verifikasi HMAC-SHA256 timingSafeEqual", as
   assert.match(source, /timingSafeEqual/);
 });
 
+test("safety: webhook AYO tidak menolak tanda tangan yang tidak cocok selama mode ketat belum dinyalakan", async () => {
+  // Skema tanda tangan AYO belum dikonfirmasi resmi; tebakan HMAC-hex yang salah tidak boleh
+  // menolak semua webhook asli. Penolakan hanya berlaku bila AYO_WEBHOOK_VERIFY_SIGNATURE=true.
+  const source = await readFile(new URL("../app/api/webhooks/ayo/route.ts", import.meta.url), "utf8");
+  const fn = source.match(/function verifyAyoWebhookSignature[\s\S]*?\r?\n}\r?\n/)?.[0] ?? "";
+  assert.ok(fn, "verifyAyoWebhookSignature tidak ditemukan");
+  assert.match(fn, /status: "invalid", reject: strict/);
+  assert.doesNotMatch(fn, /status: "(invalid|missing|unconfigured)", reject: true/);
+});
+
 test("integrity: reconciliation-runner tidak memiliki konflik $setOnInsert + $inc pada occurrenceCount (MongoDB code 40)", async () => {
   const source = await readFile(new URL("./reconciliation-runner.ts", import.meta.url), "utf8");
   const incIdx = source.indexOf("$inc: { occurrenceCount: 1 }");

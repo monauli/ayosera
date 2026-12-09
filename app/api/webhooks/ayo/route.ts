@@ -50,7 +50,9 @@ function verifyAyoWebhookSignature(rawBody: string, headers: Headers): WebhookSi
   if (providedBuf.length === expectedBuf.length && timingSafeEqual(providedBuf, expectedBuf)) {
     return { status: "verified", reject: false };
   }
-  return { status: "invalid", reject: true };
+  // Skema tanda tangan AYO belum dikonfirmasi resmi: selama mode ketat mati, ketidakcocokan
+  // hanya dicatat agar tebakan format yang salah tidak menolak semua webhook asli.
+  return { status: "invalid", reject: strict };
 }
 
 const ROUTE_PATH = "/api/webhooks/ayo";
