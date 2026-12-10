@@ -2,7 +2,8 @@ import { NextResponse } from "next/server";
 import ExcelJS from "exceljs";
 import { requireModule } from "@/lib/auth";
 import { cellValue } from "@/lib/xlsx-cell";
-import { parseRacketAddonRows } from "@/lib/ayo-racket-addon-import";
+import { addonImportLockPeriods, parseRacketAddonRows } from "@/lib/ayo-racket-addon-import";
+import { collections, withMongo } from "@/lib/mongodb";
 import { saveRacketAddonImport } from "@/lib/ayo-racket-addon-store";
 import { NO_CACHE_HEADERS } from "@/lib/no-cache";
 import { currentStoreId } from "@/lib/olsera-store-id";
@@ -43,7 +44,28 @@ export async function POST(request: Request) {
     }
 
     const storeId = currentStoreId();
-    for (const period of parsed.periods) {
+    // Kunci periode dicek dari SEMUA baris (nilai 0 pun bisa menimpa add-on lama), memakai
+    // tanggal berkas + tanggal booking tersimpan + tanggal add-on lama, bukan tanggal berkas saja.
+    const bookingIds = parsed.rows.map((row) => row.bookingId);
+    const { storedBookingDates, existingAddonDates } = await withMongo(async () => {
+      const { bookings, ayoRacketAddons } = await collections();
+      const [bookingDocs, addonDocs] = await Promise.all([
+        bookings.find({ booking_id: { $in: bookingIds } }, { projection: { booking_id: 1, date: 1 } }).toArray(),
+        ayoRacketAddons.find({ storeId, bookingId: { $in: bookingIds } }, { projection: { bookingId: 1, date: 1 } }).toArray(),
+      ]);
+      return {
+        storedBookingDates: new Map(bookingDocs.map((doc) => [String(doc.booking_id), String(doc.date || "")])),
+        existingAddonDates: new Map(addonDocs.map((doc) => [String(doc.bookingId), String(doc.date || "")])),
+      };
+    });
+    const lockCheck = addonImportLockPeriods(parsed.rows, storedBookingDates, existingAddonDates);
+    if (lockCheck.undatedBookingIds.length) {
+      return NextResponse.json(
+        { error: `Tanggal booking tidak diketahui untuk ${lockCheck.undatedBookingIds.length} baris (mis. ${lockCheck.undatedBookingIds.slice(0, 3).join(", ")}). Sertakan kolom Date of Booking.` },
+        { status: 400, headers: NO_CACHE_HEADERS },
+      );
+    }
+    for (const period of lockCheck.periods) {
       await assertOmzetPeriodNotLocked(storeId, period);
     }
 

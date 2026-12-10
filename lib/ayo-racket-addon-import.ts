@@ -83,3 +83,26 @@ export function parseRacketAddonRows(input: readonly (readonly unknown[])[]): Ra
     headerFound: true,
   };
 }
+
+/**
+ * Periode omzet yang tersentuh impor add-on, untuk pemeriksaan kunci periode. Semua baris
+ * dihitung (termasuk nilai 0, yang bisa menimpa add-on lama), memakai tanggal dari berkas,
+ * tanggal booking tersimpan, dan tanggal add-on yang sudah ada. Baris tanpa tanggal sama
+ * sekali dikembalikan di undatedBookingIds agar route bisa menolaknya (fail-closed).
+ */
+export function addonImportLockPeriods(
+  rows: readonly RacketAddonImportRow[],
+  storedBookingDates: ReadonlyMap<string, string>,
+  existingAddonDates: ReadonlyMap<string, string>,
+): { periods: string[]; undatedBookingIds: string[] } {
+  const periods = new Set<string>();
+  const undatedBookingIds: string[] = [];
+  for (const row of rows) {
+    const dates = [row.date, storedBookingDates.get(row.bookingId), existingAddonDates.get(row.bookingId)]
+      .map((date) => (date ?? "").trim())
+      .filter((date) => /^\d{4}-\d{2}/.test(date));
+    if (!dates.length) undatedBookingIds.push(row.bookingId);
+    for (const date of dates) periods.add(date.slice(0, 7));
+  }
+  return { periods: [...periods].sort(), undatedBookingIds };
+}

@@ -37,3 +37,19 @@ test("parseRacketAddonRows: format angka ID/EN dan nilai negatif/invalid", () =>
   assert.deepEqual(result.rows.map((row) => row.amount), [1500.5, 1500, 0, 0]);
   assert.equal(result.addonCount, 2);
 });
+
+test("addonImportLockPeriods memeriksa semua baris (termasuk nol) dari tanggal berkas, booking tersimpan, dan add-on lama", async () => {
+  const { addonImportLockPeriods } = await import("./ayo-racket-addon-import.ts");
+  const result = addonImportLockPeriods(
+    [
+      { bookingId: "BK/1", date: "2026-12-02", amount: 50000, paymentId: "" },
+      { bookingId: "BK/2", date: "", amount: 0, paymentId: "" },
+      { bookingId: "BK/3", date: "2026-12-05", amount: 0, paymentId: "" },
+      { bookingId: "BK/4", date: "", amount: 30000, paymentId: "" },
+    ],
+    new Map([["BK/1", "2026-12-02"], ["BK/3", "2026-10-29"]]),
+    new Map([["BK/2", "2026-09-27"]]),
+  );
+  assert.deepEqual(result.periods, ["2026-09", "2026-10", "2026-12"]);
+  assert.deepEqual(result.undatedBookingIds, ["BK/4"]);
+});

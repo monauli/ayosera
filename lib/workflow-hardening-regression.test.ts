@@ -55,6 +55,18 @@ test("safety: webhook AYO tidak menolak tanda tangan yang tidak cocok selama mod
   assert.doesNotMatch(fn, /status: "(invalid|missing|unconfigured)", reject: true/);
 });
 
+test("cron sync AYO: backlog dan payment events dikerjakan lewat after() agar balasan cron di bawah batas 30 detik cron-job.org", async () => {
+  const source = await readFile(new URL("../app/api/cron/sync/route.ts", import.meta.url), "utf8");
+  assert.match(source, /import \{[^}]*\bafter\b[^}]*\} from "next\/server"/);
+  const afterBlock = source.match(/after\(async \(\) => \{[\s\S]*?\r?\n {4}\}\);/)?.[0] ?? "";
+  assert.ok(afterBlock, "blok after() tidak ditemukan");
+  assert.match(afterBlock, /syncAyoBacklog\(/);
+  assert.match(afterBlock, /maybeSyncAyoPaymentEvents\(/);
+  const beforeAfter = source.slice(0, source.indexOf("after(async"));
+  assert.doesNotMatch(beforeAfter, /await syncAyoBacklog\(|await maybeSyncAyoPaymentEvents\(\)/);
+  assert.match(source, /export const maxDuration = 60;/);
+});
+
 test("integrity: reconciliation-runner tidak memiliki konflik $setOnInsert + $inc pada occurrenceCount (MongoDB code 40)", async () => {
   const source = await readFile(new URL("./reconciliation-runner.ts", import.meta.url), "utf8");
   const incIdx = source.indexOf("$inc: { occurrenceCount: 1 }");

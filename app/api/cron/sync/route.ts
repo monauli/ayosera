@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import { logSyncFailure } from "@/lib/booking-sync";
 import { syncProductionListBookings } from "@/lib/production-sync";
 import { verifyCronSecret } from "@/lib/olsera-cron-auth";
@@ -88,24 +88,35 @@ export async function GET(request: Request) {
       startedAt,
       logProgress: true,
     });
-    const backlog = await syncAyoBacklog(end_date).catch((error) => ({ error: error instanceof Error ? error.message : "failed" }));
-    const paymentEvents = await maybeSyncAyoPaymentEvents().catch((error) => ({ skipped: false, reason: "failed", error: error instanceof Error ? error.message.replace(/AYO_MOBILE_TOKEN\s*[=:]\s*[^\s&]+/gi, "AYO_MOBILE_TOKEN=[redacted]") : "failed" }));
-
     const primaryFailed = result.error > 0;
-    const paymentFailed = "reason" in paymentEvents && paymentEvents.reason === "failed";
-    const overallSuccess = !primaryFailed && !paymentFailed;
+    const overallSuccess = !primaryFailed;
 
-    if (!overallSuccess) {
-      const reasons: string[] = [];
-      if (primaryFailed) reasons.push(`Booking AYO error (${result.error} hari gagal)`);
-      if (paymentFailed) reasons.push("Payment Events AYO gagal");
+    if (primaryFailed) {
       notifyOperationalAlertSafe({
         key: "cron-failed:ayo-sync",
-        severity: primaryFailed ? "critical" : "warning",
+        severity: "critical",
         title: "Cron Sinkronisasi AYO bermasalah",
-        message: `${reasons.join("; ")} pada rentang ${start_date} s/d ${end_date}.`,
+        message: `Booking AYO error (${result.error} hari gagal) pada rentang ${start_date} s/d ${end_date}.`,
       });
     }
+
+    // Backlog dan Payment Events berjalan sesudah balasan dikirim (masih dalam
+    // maxDuration 60 detik yang sama), supaya cron-job.org (batas 30 detik) tidak
+    // mencatat timeout padahal kerjanya berhasil. Kegagalan tetap dicatat & dialertkan.
+    after(async () => {
+      const backlog = await syncAyoBacklog(end_date).catch((error) => ({ error: error instanceof Error ? error.message : "failed" }));
+      const paymentEvents = await maybeSyncAyoPaymentEvents().catch((error) => ({ skipped: false, reason: "failed", error: error instanceof Error ? error.message.replace(/AYO_MOBILE_TOKEN\s*[=:]\s*[^\s&]+/gi, "AYO_MOBILE_TOKEN=[redacted]") : "failed" }));
+      const paymentFailed = "reason" in paymentEvents && paymentEvents.reason === "failed";
+      console.log("[cron:sync] deferred", JSON.stringify({ backlog, paymentEvents }));
+      if (paymentFailed) {
+        notifyOperationalAlertSafe({
+          key: "cron-failed:ayo-sync",
+          severity: "warning",
+          title: "Cron Sinkronisasi AYO bermasalah",
+          message: `Payment Events AYO gagal pada rentang ${start_date} s/d ${end_date}.`,
+        });
+      }
+    });
 
     return NextResponse.json(
       {
@@ -117,8 +128,7 @@ export async function GET(request: Request) {
         updated: result.updated,
         total: result.total_received,
         details: result,
-        backlog,
-        paymentEvents,
+        deferred: ["backlog", "paymentEvents"],
       },
       { status: overallSuccess ? 200 : 502 },
     );
