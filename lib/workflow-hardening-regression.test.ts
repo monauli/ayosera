@@ -56,15 +56,23 @@ test("safety: webhook AYO tidak menolak tanda tangan yang tidak cocok selama mod
 });
 
 test("cron sync AYO: backlog dan payment events dikerjakan lewat after() agar balasan cron di bawah batas 30 detik cron-job.org", async () => {
-  const source = await readFile(new URL("../app/api/cron/sync/route.ts", import.meta.url), "utf8");
+  const [source, manualSyncSrc] = await Promise.all([
+    readFile(new URL("../app/api/cron/sync/route.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/api/sync/route.ts", import.meta.url), "utf8"),
+  ]);
   assert.match(source, /import \{[^}]*\bafter\b[^}]*\} from "next\/server"/);
   const afterBlock = source.match(/after\(async \(\) => \{[\s\S]*?\r?\n {4}\}\);/)?.[0] ?? "";
   assert.ok(afterBlock, "blok after() tidak ditemukan");
-  assert.match(afterBlock, /syncAyoBacklog\(/);
-  assert.match(afterBlock, /maybeSyncAyoPaymentEvents\(/);
+  const peIdx = afterBlock.indexOf("maybeSyncAyoPaymentEvents(");
+  const backlogIdx = afterBlock.indexOf("syncAyoBacklog(");
+  const upcomingIdx = afterBlock.indexOf("syncAyoUpcoming(");
+  assert.ok(peIdx >= 0 && backlogIdx > peIdx && upcomingIdx > backlogIdx, "maybeSyncAyoPaymentEvents harus jalan paling awal di after() sebelum backlog dan upcoming");
   const beforeAfter = source.slice(0, source.indexOf("after(async"));
-  assert.doesNotMatch(beforeAfter, /await syncAyoBacklog\(|await maybeSyncAyoPaymentEvents\(\)/);
+  assert.doesNotMatch(beforeAfter, /await syncAyoBacklog\(|await syncAyoUpcoming\(|await maybeSyncAyoPaymentEvents\(\)/);
+  assert.match(source, /deferred:\s*\["paymentEvents",\s*"backlog",\s*"upcoming"\]/);
+  assert.match(source, /maxReconcileLookups:/);
   assert.match(source, /export const maxDuration = 60;/);
+  assert.match(manualSyncSrc, /resolveManualPaymentEventsWindow/);
 });
 
 test("integrity: reconciliation-runner tidak memiliki konflik $setOnInsert + $inc pada occurrenceCount (MongoDB code 40)", async () => {
@@ -77,17 +85,21 @@ test("integrity: reconciliation-runner tidak memiliki konflik $setOnInsert + $in
   assert.doesNotMatch(setOnInsertBlock, /occurrenceCount/);
 });
 
-test("period-lock: financial step, financial cron, dan import addon memeriksa kunci periode", async () => {
-  const [stepSrc, finCronSrc, addonSrc] = await Promise.all([
+test("period-lock: financial step, financial cron, import addon, dan webhook AYO memeriksa kunci periode", async () => {
+  const [stepSrc, finCronSrc, addonSrc, webhookSrc] = await Promise.all([
     readFile(new URL("../app/api/olsera/financial/sync/step/route.ts", import.meta.url), "utf8"),
     readFile(new URL("./cron-olsera-financial.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/api/transactions/addons/import/route.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/api/webhooks/ayo/route.ts", import.meta.url), "utf8"),
   ]);
   assert.match(stepSrc, /assertOmzetPeriodNotLocked/);
   assert.match(stepSrc, /status:\s*423/);
   assert.match(finCronSrc, /period-locked/);
   assert.match(addonSrc, /assertOmzetPeriodNotLocked/);
   assert.match(addonSrc, /status:\s*423/);
+  const filterIdx = webhookSrc.indexOf("filterUnlockedBookingItems(items)");
+  const syncIdx = webhookSrc.indexOf("syncBookingItems(writable,");
+  assert.ok(filterIdx > 0 && syncIdx > filterIdx, "webhook AYO wajib memfilter periode terkunci sebelum syncBookingItems");
 });
 
 test("ayo-payment-events-auto-sync: E11000 lock ditangani aman, hari kosong tidak memanggil bulkWrite([]), dan backfill tidak memundurkan checkpoint", async () => {

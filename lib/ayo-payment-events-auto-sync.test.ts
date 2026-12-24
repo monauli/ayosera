@@ -78,3 +78,190 @@ test("rolling run upsert keeps createdAt only on insert and updatedAt only on up
   assert.equal(update?.$setOnInsert.updatedAt, undefined);
   assert.ok(update?.$set.updatedAt);
 });
+
+test("prunes stale rolling payment events that vanished from a validated window (rescheduled or cancelled) while skipping locked periods", async () => {
+  const activeEvent = normalizeAyoPaymentEvent({
+    source_table: "order_detail",
+    booking_id: "BK-STAY",
+    reservation_payment_id: "RP-STAY",
+    id: 10,
+    date: "2026-12-23",
+    total: 99000,
+    final_status: "SUCCESS",
+  }, now);
+  const staleRescheduled = normalizeAyoPaymentEvent({
+    source_table: "order_detail",
+    booking_id: "BK-MOVED",
+    reservation_payment_id: "RP-MOVED",
+    id: 11,
+    date: "2026-12-23",
+    total: 99000,
+    final_status: "SUCCESS",
+  }, now);
+  const staleLocked = normalizeAyoPaymentEvent({
+    source_table: "order_detail",
+    booking_id: "BK-LOCKED",
+    reservation_payment_id: "RP-LOCKED",
+    id: 12,
+    date: "2026-11-30",
+    total: 150000,
+    final_status: "SUCCESS",
+  }, now);
+
+  const deletedFilters: Record<string, unknown>[] = [];
+  const sample = fake({
+    existing: [activeEvent, staleRescheduled, staleLocked],
+    fetch: async () => ({ events: [activeEvent], expectedTotalTransaction: 1, expectedTotal: 99000 }),
+  });
+  const result = await syncAyoPaymentEventsAutomatically({
+    ...sample.context,
+    forceWindow: { start: "2026-11-29", end: "2026-12-24" },
+    isPeriodLocked: async (period) => period === "2026-11",
+    events: {
+      ...sample.context.events,
+      async deleteMany(filter: Record<string, unknown>) {
+        deletedFilters.push(filter);
+        return { deletedCount: 1 };
+      },
+    },
+  });
+
+  assert.equal(result.skipped, false);
+  if (!result.skipped) {
+    assert.equal(result.removed, 1);
+  }
+  assert.equal(deletedFilters.length, 1);
+  const deletedIds = (deletedFilters[0]._id as { $in: string[] }).$in;
+  assert.deepEqual(deletedIds, [`${PAYMENT_EVENT_SYNC_RUN_ID}:${staleRescheduled._id}`]);
+  assert.equal(deletedFilters[0].runId, PAYMENT_EVENT_SYNC_RUN_ID);
+});
+
+test("does not prune an existing rolling event whose booking date lies outside the validated window", async () => {
+  const activeEvent = normalizeAyoPaymentEvent({
+    source_table: "order_detail",
+    booking_id: "BK-IN",
+    reservation_payment_id: "RP-IN",
+    id: 20,
+    date: "2026-12-23",
+    total: 99000,
+    final_status: "SUCCESS",
+  }, now);
+  const outsideDateEvent = normalizeAyoPaymentEvent({
+    source_table: "order_detail",
+    booking_id: "BK-OUT",
+    reservation_payment_id: "RP-OUT",
+    id: 21,
+    payment_date: "2026-12-23T05:00:00Z",
+    date: "2026-12-30",
+    total: 99000,
+    final_status: "SUCCESS",
+  }, now);
+
+  let deleteCalls = 0;
+  const sample = fake({
+    existing: [activeEvent, outsideDateEvent],
+    fetch: async () => ({ events: [activeEvent], expectedTotalTransaction: 1, expectedTotal: 99000 }),
+  });
+  const result = await syncAyoPaymentEventsAutomatically({
+    ...sample.context,
+    forceWindow: { start: "2026-12-22", end: "2026-12-24" },
+    events: {
+      ...sample.context.events,
+      async deleteMany() {
+        deleteCalls += 1;
+        return { deletedCount: 0 };
+      },
+    },
+  });
+
+  assert.equal(result.skipped, false);
+  if (!result.skipped) assert.equal(result.removed, 0);
+  assert.equal(deleteCalls, 0);
+});
+
+test("does not overwrite an existing rolling payment event whose previous period is locked when rescheduled into an open window", async () => {
+  const existingLocked = normalizeAyoPaymentEvent({
+    source_table: "order_detail",
+    booking_id: "BK-MOVED-FROM-LOCKED",
+    reservation_payment_id: "RP-LOCK-MOVE",
+    id: 30,
+    date: "2026-11-28",
+    total: 99000,
+    final_status: "SUCCESS",
+  }, now);
+  const incomingMovedToOpen = normalizeAyoPaymentEvent({
+    source_table: "order_detail",
+    booking_id: "BK-MOVED-FROM-LOCKED",
+    reservation_payment_id: "RP-LOCK-MOVE",
+    id: 30,
+    date: "2026-12-05",
+    total: 99000,
+    final_status: "SUCCESS",
+  }, now);
+  const incomingOpenNormal = normalizeAyoPaymentEvent({
+    source_table: "order_detail",
+    booking_id: "BK-DEC-NORMAL",
+    reservation_payment_id: "RP-DEC-NORMAL",
+    id: 31,
+    date: "2026-12-05",
+    total: 150000,
+    final_status: "SUCCESS",
+  }, now);
+
+  const writtenOps: unknown[] = [];
+  const sample = fake({
+    existing: [existingLocked],
+    fetch: async () => ({
+      events: [incomingMovedToOpen, incomingOpenNormal],
+      expectedTotalTransaction: 2,
+      expectedTotal: 249000,
+    }),
+  });
+  // Ensure existingLocked has its real period ("2026-11") in the fake collection.
+  sample.rows[0].period = "2026-11";
+
+  await syncAyoPaymentEventsAutomatically({
+    ...sample.context,
+    forceWindow: { start: "2026-12-01", end: "2026-12-05" },
+    isPeriodLocked: async (period) => period === "2026-11",
+    events: {
+      ...sample.context.events,
+      async bulkWrite(ops: unknown[]) {
+        writtenOps.push(...ops);
+      },
+    },
+  });
+
+  assert.equal(writtenOps.length, 1);
+  assert.match(JSON.stringify(writtenOps[0]), /BK-DEC-NORMAL/);
+  assert.doesNotMatch(JSON.stringify(writtenOps[0]), /BK-MOVED-FROM-LOCKED/);
+});
+
+test("fails closed and releases lock when isPeriodLocked throws during payment-event sync", async () => {
+  const sample = fake({
+    existing: [event(1)],
+    fetch: async () => ({ events: [event(1)], expectedTotalTransaction: 1, expectedTotal: 100 }),
+  });
+  let writes = 0;
+  let deletes = 0;
+  await assert.rejects(() =>
+    syncAyoPaymentEventsAutomatically({
+      ...sample.context,
+      isPeriodLocked: async () => {
+        throw new Error("MongoDB lock lookup failed");
+      },
+      events: {
+        ...sample.context.events,
+        async bulkWrite() {
+          writes += 1;
+        },
+        async deleteMany() {
+          deletes += 1;
+        },
+      },
+    }),
+  );
+  assert.equal(writes, 0);
+  assert.equal(deletes, 0);
+  assert.equal((sample.state.lockUntil as Date).getTime(), 0);
+});

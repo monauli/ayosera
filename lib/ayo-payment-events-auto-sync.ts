@@ -30,7 +30,7 @@ export function resolvePaymentEventSyncWindow(lastSuccessfulSyncAt: Date | null,
 
 type State = Partial<AyoPaymentEventSyncStateDocument> & { _id: typeof PAYMENT_EVENT_SYNC_STATE_ID; lockUntil?: Date };
 type StateCollection = { findOne(filter: Record<string, unknown>): Promise<State | null>; findOneAndUpdate(filter: Record<string, unknown>, update: Record<string, unknown>, options: { upsert: true; returnDocument: "after" }): Promise<State | null>; updateOne(filter: Record<string, unknown>, update: Record<string, unknown>, options?: { upsert?: boolean }): Promise<unknown> };
-type EventsCollection = { find(filter: Record<string, unknown>): { toArray(): Promise<AyoPaymentEventStagingEvent[]> }; bulkWrite(operations: unknown[]): Promise<unknown> };
+type EventsCollection = { find(filter: Record<string, unknown>): { toArray(): Promise<AyoPaymentEventStagingEvent[]> }; bulkWrite(operations: unknown[]): Promise<unknown>; deleteMany?(filter: Record<string, unknown>): Promise<unknown> };
 type RunsCollection = { updateOne(filter: Record<string, unknown>, update: Record<string, unknown>, options: { upsert: true }): Promise<unknown> };
 export type PaymentEventAutoSyncContext = { state: StateCollection; events: EventsCollection; runs: RunsCollection; fetch?: typeof fetchAyoPaymentEvents; now?: () => Date; env?: Record<string, string | undefined>; forceWindow?: { start: string; end: string }; isPeriodLocked?: (period: string) => Promise<boolean> };
 
@@ -58,22 +58,82 @@ export async function syncAyoPaymentEventsAutomatically(context: PaymentEventAut
     const plan = planBackfill(normalized.events, existing.map((event) => event.payload));
     if (plan.conflict) throw new Error("Payment-event identity conflict.");
     const fetchedAt = (context.now ?? (() => new Date()))();
-    // Jangan pernah menulis payment event ke periode omzet yang sudah dikunci
-    // (mis. jendela overlap 7 hari di awal bulan baru yang menyentuh bulan lalu).
+    // Jangan pernah menulis atau menghapus payment event pada periode omzet yang sudah dikunci
+    // (mis. jendela overlap 7 hari di awal bulan baru yang menyentuh bulan lalu, atau event lama
+    // dari periode terkunci yang di-reschedule ke rentang terbuka). Fail closed bila cek lock gagal.
+    const lockedPeriodCache = new Map<string, boolean>();
+    const checkPeriodLocked = async (period: string) => {
+      if (!context.isPeriodLocked || !/^\d{4}-\d{2}$/.test(period)) return false;
+      const cached = lockedPeriodCache.get(period);
+      if (cached !== undefined) return cached;
+      const isLocked = await context.isPeriodLocked(period);
+      lockedPeriodCache.set(period, isLocked);
+      return isLocked;
+    };
+
     let writableEvents = plan.finalProjectedEvents;
     if (context.isPeriodLocked && writableEvents.length > 0) {
-      const periods = [...new Set(writableEvents.map((event) => event.eventDate.toISOString().slice(0, 7)))];
-      const lockedPeriods = new Set<string>();
-      for (const period of periods) {
-        if (await context.isPeriodLocked(period).catch(() => false)) lockedPeriods.add(period);
+      const targetFiltered: typeof writableEvents = [];
+      for (const event of writableEvents) {
+        if (await checkPeriodLocked(event.eventDate.toISOString().slice(0, 7))) continue;
+        targetFiltered.push(event);
       }
-      if (lockedPeriods.size > 0) {
-        writableEvents = writableEvents.filter((event) => !lockedPeriods.has(event.eventDate.toISOString().slice(0, 7)));
+      writableEvents = targetFiltered;
+
+      if (writableEvents.length > 0) {
+        const writableDocIds = writableEvents.map((event) => `${PAYMENT_EVENT_SYNC_RUN_ID}:${event._id}`);
+        const writableDocIdSet = new Set(writableDocIds);
+        const existingById = await context.events.find({ _id: { $in: writableDocIds }, runId: PAYMENT_EVENT_SYNC_RUN_ID }).toArray();
+        const existingPeriodByDocId = new Map<string, string>();
+        for (const doc of existingById) {
+          if (!writableDocIdSet.has(doc._id)) continue;
+          const period = doc.eventDate instanceof Date
+            ? doc.eventDate.toISOString().slice(0, 7)
+            : String(doc.period ?? "").slice(0, 7);
+          if (/^\d{4}-\d{2}$/.test(period)) existingPeriodByDocId.set(doc._id, period);
+        }
+        const safeWritable: typeof writableEvents = [];
+        for (const event of writableEvents) {
+          const existingPeriod = existingPeriodByDocId.get(`${PAYMENT_EVENT_SYNC_RUN_ID}:${event._id}`);
+          if (existingPeriod && (await checkPeriodLocked(existingPeriod))) continue;
+          safeWritable.push(event);
+        }
+        writableEvents = safeWritable;
       }
     }
     if (writableEvents.length > 0) {
       await context.events.bulkWrite(writableEvents.map((event) => ({ updateOne: { filter: { _id: `${PAYMENT_EVENT_SYNC_RUN_ID}:${event._id}` }, update: { $set: { ...event, _id: `${PAYMENT_EVENT_SYNC_RUN_ID}:${event._id}`, runId: PAYMENT_EVENT_SYNC_RUN_ID, period: event.eventDate.toISOString().slice(0, 7), eventIdentity: event.identity, payload: event, fetchedAt } }, upsert: true } })));
     }
+
+    // Batch sudah lolos validatePaymentPeriod (jumlah baris + total Rupiah cocok 100% dengan AYO).
+    // Hapus event rolling lama di dalam rentang [window.start, window.end] yang sudah tidak lagi
+    // dikembalikan AYO (karena booking di-reschedule ke tanggal luar rentang atau dibatalkan),
+    // dengan tetap menjaga periode terkunci agar tidak pernah tersentuh.
+    const apiIdentities = new Set(normalized.events.map((event) => event.identity));
+    const staleCandidates = existing.filter((event) => {
+      const identityKey = event.eventIdentity || event.identity;
+      if (!identityKey || apiIdentities.has(identityKey)) return false;
+      const bookingDate = typeof event.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(event.date) ? event.date : null;
+      if (bookingDate && (bookingDate < window.start || bookingDate > window.end)) return false;
+      return true;
+    });
+    const staleToRemove: AyoPaymentEventStagingEvent[] = [];
+    for (const stale of staleCandidates) {
+      const stalePeriod = stale.eventDate instanceof Date
+        ? stale.eventDate.toISOString().slice(0, 7)
+        : String(stale.period ?? "").slice(0, 7);
+      if (stalePeriod && (await checkPeriodLocked(stalePeriod))) continue;
+      staleToRemove.push(stale);
+    }
+    let removed = 0;
+    if (staleToRemove.length > 0 && context.events.deleteMany) {
+      await context.events.deleteMany({
+        _id: { $in: staleToRemove.map((event) => event._id) },
+        runId: PAYMENT_EVENT_SYNC_RUN_ID,
+      });
+      removed = staleToRemove.length;
+    }
+
     const aggregate = aggregatePaymentEvents(normalized.events);
     const run: Omit<AyoPaymentEventStagingRun, "updatedAt"> = { _id: PAYMENT_EVENT_SYNC_RUN_ID, periods: {}, status: "staging", createdAt: now, createdBy: "auto-sync" };
     await context.runs.updateOne({ _id: PAYMENT_EVENT_SYNC_RUN_ID }, { $setOnInsert: run, $set: { updatedAt: fetchedAt } }, { upsert: true });
@@ -87,6 +147,7 @@ export async function syncAyoPaymentEventsAutomatically(context: PaymentEventAut
           rowsFetched: api.events.length,
           inserted: plan.wouldInsert,
           updated: plan.wouldUpdate,
+          removed,
           unchanged: plan.unchanged,
           duplicate: normalized.duplicates,
           conflict: normalized.conflicts + plan.conflict,
@@ -99,7 +160,7 @@ export async function syncAyoPaymentEventsAutomatically(context: PaymentEventAut
         },
       },
     );
-    return { skipped: false as const, window, rowsFetched: api.events.length, inserted: plan.wouldInsert, updated: plan.wouldUpdate, unchanged: plan.unchanged, duplicate: normalized.duplicates, conflict: normalized.conflicts + plan.conflict, invalid: normalized.invalid, totalAmount: aggregate.totalAmount };
+    return { skipped: false as const, window, rowsFetched: api.events.length, inserted: plan.wouldInsert, updated: plan.wouldUpdate, removed, unchanged: plan.unchanged, duplicate: normalized.duplicates, conflict: normalized.conflicts + plan.conflict, invalid: normalized.invalid, totalAmount: aggregate.totalAmount };
   } catch (error) {
     await context.state.updateOne({ _id: PAYMENT_EVENT_SYNC_STATE_ID, runId }, { $set: { lastError: safeError(error), lockUntil: new Date(0) } });
     throw error;

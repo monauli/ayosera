@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 import {
   extractBookingItems,
+  filterUnlockedBookingItems,
   logSyncFailure,
   syncBookingItems,
   writeMongoSyncLog,
@@ -173,12 +174,29 @@ export async function POST(request: Request) {
   let logMessage = items.length ? `Diterima ${items.length} item booking` : "Diterima (tanpa item booking)";
   try {
     if (items.length) {
-      const result = await syncBookingItems(items, {
-        type: "webhook",
-        message: "AYO webhook received",
-        startedAt,
-      });
-      console.log("AYO WEBHOOK SYNC OK", result);
+      const { writable, skippedLocked, lockedPeriods } = await filterUnlockedBookingItems(items);
+      if (writable.length) {
+        const result = await syncBookingItems(writable, {
+          type: "webhook",
+          message: skippedLocked
+            ? `AYO webhook received (${skippedLocked} item dilewati karena periode terkunci: ${lockedPeriods.join(", ")})`
+            : "AYO webhook received",
+          startedAt,
+        });
+        console.log("AYO WEBHOOK SYNC OK", { ...result, skippedLocked, lockedPeriods });
+        if (skippedLocked) {
+          logMessage = `Diterima ${writable.length} item booking (${skippedLocked} dilewati: periode ${lockedPeriods.join(", ")} terkunci)`;
+        }
+      } else {
+        logMessage = `Dilewati ${skippedLocked} item booking (periode omzet terkunci: ${lockedPeriods.join(", ")})`;
+        await writeMongoSyncLog({
+          type: "webhook",
+          status: "success",
+          message: logMessage,
+          recordsProcessed: 0,
+          startedAt,
+        });
+      }
     } else {
       // Tidak ada item booking yang bisa dipetakan; cukup catat event-nya.
       await writeMongoSyncLog({

@@ -3,7 +3,7 @@ import { logSyncFailure } from "@/lib/booking-sync";
 import { syncProductionListBookings } from "@/lib/production-sync";
 import { verifyCronSecret } from "@/lib/olsera-cron-auth";
 import { maybeSyncAyoPaymentEvents } from "@/lib/ayo-payment-events-auto-sync";
-import { ayoBacklogDates } from "@/lib/backlog-sync";
+import { ayoBacklogDates, ayoUpcomingDates } from "@/lib/backlog-sync";
 import { collections, withMongo } from "@/lib/mongodb";
 import { currentStoreId } from "@/lib/olsera-store-id";
 import { getOmzetPeriodLock } from "@/lib/reconciliation-omzet-period-lock";
@@ -23,6 +23,8 @@ function formatJakartaDate(date: Date) {
   }).format(date);
 }
 
+const CRON_DEFERRED_MAX_RECONCILE_LOOKUPS = 15;
+
 /**
  * Re-pull one rotating slice of older dates (lib/backlog-sync.ts) so late
  * payments and price revisions on past bookings are picked up, both in
@@ -30,8 +32,7 @@ function formatJakartaDate(date: Date) {
  * rotation index is the number of scheduled runs so far; locked omzet periods
  * are skipped.
  */
-async function syncAyoBacklog(today: string) {
-  const runIndex = await withMongo(async () => (await collections()).syncLogs.countDocuments({ type: "scheduled" }));
+async function syncAyoBacklog(today: string, runIndex: number) {
   const lockedPeriods = new Set<string>();
   for (const date of ayoBacklogDates(today, runIndex)) {
     const period = date.slice(0, 7);
@@ -40,9 +41,31 @@ async function syncAyoBacklog(today: string) {
   const dates = ayoBacklogDates(today, runIndex).filter((date) => !lockedPeriods.has(date.slice(0, 7)));
   if (!dates.length) return { skipped: true, lockedPeriods: [...lockedPeriods] };
   const range = { start_date: dates[0], end_date: dates.at(-1)! };
-  const result = await syncProductionListBookings({ ...range, type: "backfill" });
+  const result = await syncProductionListBookings({
+    ...range,
+    type: "backfill",
+    maxReconcileLookups: CRON_DEFERRED_MAX_RECONCILE_LOOKUPS,
+  });
   const paymentEvents = await maybeSyncAyoPaymentEvents({ forceWindow: { start: range.start_date, end: range.end_date } });
-  return { range, inserted: result.inserted, updated: result.updated, error: result.error, paymentEvents };
+  return { range, inserted: result.inserted, updated: result.updated, reconciled: result.reconciled, error: result.error, paymentEvents };
+}
+
+/**
+ * Re-pull one rotating slice of upcoming dates (`today + 1` .. `today + 14`)
+ * so future bookings entered via webhook that get rescheduled or cancelled
+ * before their original date arrives are reconciled promptly. Bookings only
+ * (payment events staging only covers dates up to today).
+ */
+async function syncAyoUpcoming(today: string, runIndex: number) {
+  const dates = ayoUpcomingDates(today, runIndex);
+  if (!dates.length) return { skipped: true };
+  const range = { start_date: dates[0], end_date: dates.at(-1)! };
+  const result = await syncProductionListBookings({
+    ...range,
+    type: "backfill",
+    maxReconcileLookups: CRON_DEFERRED_MAX_RECONCILE_LOOKUPS,
+  });
+  return { range, inserted: result.inserted, updated: result.updated, reconciled: result.reconciled, error: result.error };
 }
 
 /**
@@ -100,14 +123,16 @@ export async function GET(request: Request) {
       });
     }
 
-    // Backlog dan Payment Events berjalan sesudah balasan dikirim (masih dalam
-    // maxDuration 60 detik yang sama), supaya cron-job.org (batas 30 detik) tidak
-    // mencatat timeout padahal kerjanya berhasil. Kegagalan tetap dicatat & dialertkan.
+    // Payment Events rolling dijalankan PALING AWAL di after() agar sumber utama
+    // Dashboard/Rekonsiliasi/Export tidak pernah kalah budget 60 detik oleh
+    // rotasi backlog/upcoming; kegagalan tetap dicatat & dialertkan.
     after(async () => {
-      const backlog = await syncAyoBacklog(end_date).catch((error) => ({ error: error instanceof Error ? error.message : "failed" }));
       const paymentEvents = await maybeSyncAyoPaymentEvents().catch((error) => ({ skipped: false, reason: "failed", error: error instanceof Error ? error.message.replace(/AYO_MOBILE_TOKEN\s*[=:]\s*[^\s&]+/gi, "AYO_MOBILE_TOKEN=[redacted]") : "failed" }));
+      const runIndex = await withMongo(async () => (await collections()).syncLogs.countDocuments({ type: "scheduled" })).catch(() => 0);
+      const backlog = await syncAyoBacklog(end_date, runIndex).catch((error) => ({ error: error instanceof Error ? error.message : "failed" }));
+      const upcoming = await syncAyoUpcoming(end_date, runIndex).catch((error) => ({ error: error instanceof Error ? error.message : "failed" }));
       const paymentFailed = "reason" in paymentEvents && paymentEvents.reason === "failed";
-      console.log("[cron:sync] deferred", JSON.stringify({ backlog, paymentEvents }));
+      console.log("[cron:sync] deferred", JSON.stringify({ paymentEvents, backlog, upcoming }));
       if (paymentFailed) {
         notifyOperationalAlertSafe({
           key: "cron-failed:ayo-sync",
@@ -128,7 +153,7 @@ export async function GET(request: Request) {
         updated: result.updated,
         total: result.total_received,
         details: result,
-        deferred: ["backlog", "paymentEvents"],
+        deferred: ["paymentEvents", "backlog", "upcoming"],
       },
       { status: overallSuccess ? 200 : 502 },
     );

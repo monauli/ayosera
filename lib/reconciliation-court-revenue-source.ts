@@ -7,7 +7,7 @@
 import "server-only";
 import { evaluateCourtRevenue, type CourtRevenueComparisonInput, type CourtRevenueSideData, type RuleEvaluation } from "./reconciliation-rules.ts";
 import { ayoCourtBucket, allCourtKeys, olseraCourtBucket, PADEL_UNIDENTIFIED_BUCKET, type CourtMappingConfidence } from "./court-mapping.ts";
-import { getRevenueAmount, isRevenueEligibleTransaction } from "./revenue.ts";
+import { getRevenueAmount, isCancelledTransaction, isRevenueEligibleTransaction } from "./revenue.ts";
 import type { BookingDocument, OlseraOrderItemDocument } from "./mongodb.ts";
 import { readActiveStagedPaymentEvents, type StagingReadContext } from "./ayo-payment-event-staging.ts";
 
@@ -75,8 +75,17 @@ export async function loadCourtRevenueFindings(
 
   const ayoBySlot = new Map<string, SideAccumulator>();
   if (validated) {
+    // Konsisten dengan Dashboard & Omzet Ledger: payment event milik booking
+    // yang sudah dibatalkan tidak dihitung sebagai omzet AYO.
+    const cancelledBookingIds = new Set(
+      bookingRows.filter((booking) => isCancelledTransaction(booking)).map((booking) => booking.booking_id),
+    );
     // A payment event is idempotent by its business identity, never bookingId.
-    const events = new Map(validated.events.filter((event) => event.bookingId.startsWith("BK")).map((event) => [event.identity, event]));
+    const events = new Map(
+      validated.events
+        .filter((event) => event.bookingId.startsWith("BK") && !cancelledBookingIds.has(event.bookingId))
+        .map((event) => [event.identity, event]),
+    );
     for (const event of events.values()) {
       const bucket = ayoCourtBucket(event.fieldName);
       if (!bucket) continue;

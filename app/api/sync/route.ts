@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAnyModule } from "@/lib/auth";
 import { logSyncFailure } from "@/lib/booking-sync";
-import { syncProductionListBookings } from "@/lib/production-sync";
+import { resolveManualPaymentEventsWindow, syncProductionListBookings } from "@/lib/production-sync";
 import { maybeSyncAyoPaymentEvents } from "@/lib/ayo-payment-events-auto-sync";
 import { currentStoreId } from "@/lib/olsera-store-id";
 import { assertOmzetRangeNotLocked, OmzetPeriodLockError } from "@/lib/reconciliation-omzet-period-lock";
@@ -76,9 +76,12 @@ export async function POST(request: Request) {
       logProgress: true,
     });
 
-    const paymentEvents = await maybeSyncAyoPaymentEvents({
-      forceWindow: filters.start_date && filters.end_date ? { start: filters.start_date, end: filters.end_date } : undefined,
-    }).catch((error) => ({ skipped: false, reason: "failed", error: error instanceof Error ? error.message.replace(/AYO_MOBILE_TOKEN\s*[=:]\s*[^\s&]+/gi, "AYO_MOBILE_TOKEN=[redacted]") : "failed" }));
+    const paymentWindow = resolveManualPaymentEventsWindow(filters, formatJakartaDate(new Date()));
+    const paymentEvents = paymentWindow === null
+      ? { skipped: true as const, reason: "future-window" as const }
+      : await maybeSyncAyoPaymentEvents({
+          forceWindow: paymentWindow,
+        }).catch((error) => ({ skipped: false, reason: "failed", error: error instanceof Error ? error.message.replace(/AYO_MOBILE_TOKEN\s*[=:]\s*[^\s&]+/gi, "AYO_MOBILE_TOKEN=[redacted]") : "failed" }));
     return NextResponse.json({ ...result, paymentEvents });
   } catch (error) {
     // Penolakan auth (401/403), payload tidak valid (400), atau periode terkunci (423)

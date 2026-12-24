@@ -10,9 +10,13 @@ import {
   writeMongoSyncLog,
   type BookingImportResult,
 } from "./booking-sync.ts";
+import { collections, withMongo } from "./mongodb.ts";
+import { currentStoreId } from "./olsera-store-id.ts";
+import { isCancelledTransaction } from "./revenue.ts";
 
 const INCOMPLETE_DAY_WARNING = "Possible incomplete day because received count reached limit.";
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const DEFAULT_MAX_RECONCILE_LOOKUPS_PER_DAY = 50;
 
 export type ProductionSyncDayResult = {
   date: string;
@@ -21,6 +25,8 @@ export type ProductionSyncDayResult = {
   updated: number;
   duplicate: number;
   error: number;
+  reconciled: number;
+  unconfirmed_missing: number;
   warning?: string;
   error_message?: string;
 };
@@ -32,6 +38,8 @@ export type ProductionSyncResult = {
   updated: number;
   duplicate: number;
   error: number;
+  reconciled: number;
+  unconfirmed_missing: number;
   total_days_synced: number;
   warning_days: number;
   recordsProcessed: number;
@@ -45,13 +53,128 @@ export type ProductionListBookingsSyncOptions = Omit<AyoBookingPayload, "token" 
    *  filesystem Vercel read-only. */
   saveSamples?: boolean;
   logProgress?: boolean;
+  /** Re-verify local active bookings missing from a complete daily list-bookings response. Default true. */
+  reconcileMissing?: boolean;
+  /** Cap per-day booking_id lookups during missing-booking reconciliation. Default 50. */
+  maxReconcileLookups?: number;
 };
 
-export async function syncProductionListBookings(options: ProductionListBookingsSyncOptions = {}) {
+export type LocalActiveBookingCandidate = {
+  booking_id: string;
+  date?: string;
+  status?: string;
+  raw?: unknown;
+};
+
+export type ProductionSyncDependencies = {
+  fetchAyoBookings?: typeof fetchAyoBookings;
+  upsertBookingItems?: typeof upsertBookingItems;
+  writeMongoSyncLog?: typeof writeMongoSyncLog;
+  findMissingActiveLocalBookings?: (date: string, liveIds: string[]) => Promise<LocalActiveBookingCandidate[]>;
+  findExistingBookingPeriods?: (bookingIds: string[]) => Promise<Map<string, string>>;
+  isPeriodLocked?: (period: string) => Promise<boolean>;
+};
+
+async function defaultFindMissingActiveLocalBookings(date: string, liveIds: string[]): Promise<LocalActiveBookingCandidate[]> {
+  return withMongo(async () => {
+    const { bookings } = await collections();
+    return bookings
+      .find({
+        date,
+        ...(liveIds.length ? { booking_id: { $nin: liveIds } } : {}),
+        status: { $ne: "CANCELLED" },
+      })
+      .project<LocalActiveBookingCandidate>({ booking_id: 1, date: 1, status: 1, raw: 1 })
+      .toArray();
+  });
+}
+
+async function defaultFindExistingBookingPeriods(bookingIds: string[]): Promise<Map<string, string>> {
+  if (!bookingIds.length) return new Map();
+  return withMongo(async () => {
+    const { bookings } = await collections();
+    const docs = await bookings
+      .find({ booking_id: { $in: bookingIds } })
+      .project<{ booking_id: string; date?: string }>({ booking_id: 1, date: 1 })
+      .toArray();
+    const periods = new Map<string, string>();
+    for (const doc of docs) {
+      const period = typeof doc.date === "string" ? doc.date.slice(0, 7) : "";
+      if (doc.booking_id && /^\d{4}-\d{2}$/.test(period)) {
+        periods.set(doc.booking_id, period);
+      }
+    }
+    return periods;
+  });
+}
+
+async function defaultIsPeriodLocked(period: string): Promise<boolean> {
+  return withMongo(async () => {
+    const { reconciliationOmzetPeriodLocks } = await collections();
+    const lock = await reconciliationOmzetPeriodLocks.findOne({ _id: `${currentStoreId()}:${period}` });
+    return lock?.status === "locked";
+  });
+}
+
+/**
+ * Resolves the payment-events sync window for a manual `/api/sync` request.
+ * - Returns `undefined` when no date filter was provided (use default rolling window).
+ * - Returns `null` when the requested range starts strictly in the future (`> today`),
+ *   so future bookings do not prematurely stage payment events before their play date.
+ * - Clamps `end` to `today` when a range spans across today into future dates.
+ */
+export function resolveManualPaymentEventsWindow(
+  filters: Pick<ProductionListBookingsSyncOptions, "date" | "start_date" | "end_date">,
+  today = todayJakarta(),
+): { start: string; end: string } | null | undefined {
+  const rawStart = filters.start_date || filters.date || filters.end_date;
+  const rawEnd = filters.end_date || filters.date || filters.start_date;
+  if (!rawStart || !rawEnd) return undefined;
+  if (rawStart > today) return null;
+  return { start: rawStart, end: rawEnd > today ? today : rawEnd };
+}
+
+function hasNarrowingFilter(options: ProductionListBookingsSyncOptions) {
+  return Boolean(
+    options.booking_id ||
+      options.field_name ||
+      options.start_time ||
+      options.end_time ||
+      options.booking_source ||
+      options.status,
+  );
+}
+
+export async function syncProductionListBookings(
+  options: ProductionListBookingsSyncOptions = {},
+  deps: ProductionSyncDependencies = {},
+) {
   const startedAt = options.startedAt || new Date();
   const limit = normalizeLimit(options.limit);
   const dates = resolveSyncDates(options);
   const baseFilters = toDailyListBookingFilters(options, limit);
+  const fetchBookings = deps.fetchAyoBookings ?? fetchAyoBookings;
+  const upsertItems = deps.upsertBookingItems ?? upsertBookingItems;
+  const writeLog = deps.writeMongoSyncLog ?? writeMongoSyncLog;
+  const findMissingLocal = deps.findMissingActiveLocalBookings ?? defaultFindMissingActiveLocalBookings;
+  const findExistingPeriods = deps.findExistingBookingPeriods ?? defaultFindExistingBookingPeriods;
+  const checkPeriodLocked = deps.isPeriodLocked ?? defaultIsPeriodLocked;
+  const lockedCache = new Map<string, boolean>();
+  const isPeriodLockedCached = async (period: string) => {
+    if (!/^\d{4}-\d{2}$/.test(period)) return false;
+    const cached = lockedCache.get(period);
+    if (cached !== undefined) return cached;
+    // Fail closed: do NOT swallow lock-check errors as `false`, or a transient
+    // DB failure could silently mutate/move bookings in a locked omzet period.
+    const locked = await checkPeriodLocked(period);
+    lockedCache.set(period, locked);
+    return locked;
+  };
+  const canReconcileMissing = options.reconcileMissing !== false && !hasNarrowingFilter(options);
+  const maxReconcileLookups = Math.max(
+    1,
+    Math.floor(options.maxReconcileLookups ?? DEFAULT_MAX_RECONCILE_LOOKUPS_PER_DAY),
+  );
   const days: ProductionSyncDayResult[] = [];
   const totals = {
     total_received: 0,
@@ -59,6 +182,8 @@ export async function syncProductionListBookings(options: ProductionListBookings
     updated: 0,
     duplicate: 0,
     error: 0,
+    reconciled: 0,
+    unconfirmed_missing: 0,
     total_days_synced: 0,
     warning_days: 0,
   };
@@ -71,16 +196,27 @@ export async function syncProductionListBookings(options: ProductionListBookings
       updated: 0,
       duplicate: 0,
       error: 0,
+      reconciled: 0,
+      unconfirmed_missing: 0,
     };
 
     try {
-      const response = await fetchAyoBookings({ ...baseFilters, date, limit });
+      const dayPeriodLocked = await isPeriodLockedCached(date.slice(0, 7));
+      if (dayPeriodLocked) {
+        if (options.logProgress !== false) {
+          console.log(`[sync:prod] date=${date} skipped (period ${date.slice(0, 7)} locked)`);
+        }
+        days.push(day);
+        continue;
+      }
+
+      const response = await fetchBookings({ ...baseFilters, date, limit });
       const items = extractBookingItems(response.data);
       day.received = items.length;
       totals.total_received += day.received;
       totals.total_days_synced += 1;
 
-      if (day.received === limit) {
+      if (day.received >= limit) {
         day.warning = INCOMPLETE_DAY_WARNING;
         totals.warning_days += 1;
       }
@@ -92,8 +228,98 @@ export async function syncProductionListBookings(options: ProductionListBookings
         });
       }
 
-      const importResult = await upsertBookingItems(items);
+      // Guard against cross-month reschedules moving an existing booking OUT of
+      // a locked omzet period (or writing an item into a locked target period).
+      const liveIds = items
+        .map((item) => String(item.booking_id ?? "").trim())
+        .filter(Boolean);
+      const existingPeriods = liveIds.length > 0 ? await findExistingPeriods(liveIds) : new Map<string, string>();
+      const writableItems: Record<string, unknown>[] = [];
+      for (const item of items) {
+        const id = String(item.booking_id ?? "").trim();
+        const existingPeriod = id ? existingPeriods.get(id) : undefined;
+        if (existingPeriod && (await isPeriodLockedCached(existingPeriod))) {
+          continue;
+        }
+        const itemPeriod = String(item.date ?? "").slice(0, 7);
+        if (itemPeriod && (await isPeriodLockedCached(itemPeriod))) {
+          continue;
+        }
+        writableItems.push(item);
+      }
+
+      const importResult = await upsertItems(writableItems);
       applyImportResult(day, totals, importResult);
+
+      // AYO tidak mengirim webhook saat booking di-reschedule ke tanggal lain.
+      // Bila daftar harian ini lengkap (< limit & tanpa filter penyempit), cek
+      // booking aktif di MongoDB untuk tanggal ini yang hilang dari respons AYO,
+      // lalu verifikasi ulang per booking_id agar jadwal barunya langsung terupdate.
+      if (canReconcileMissing && !day.warning) {
+        const missingCandidates = (await findMissingLocal(date, liveIds)).filter(
+          (doc) => Boolean(doc.booking_id) && !isCancelledTransaction(doc),
+        );
+        if (missingCandidates.length > 0) {
+          if (missingCandidates.length > maxReconcileLookups && options.logProgress !== false) {
+            console.warn(
+              `[sync:prod] date=${date} missingCandidates=${missingCandidates.length} exceeds maxReconcileLookups=${maxReconcileLookups}; remaining will be checked next run`,
+            );
+          }
+          const batch = missingCandidates.slice(0, maxReconcileLookups);
+          const reconciledItems: Record<string, unknown>[] = [];
+
+          for (const candidate of batch) {
+            try {
+              let lookup = await fetchBookings({ booking_id: candidate.booking_id, limit });
+              let matched = extractBookingItems(lookup.data).filter(
+                (item) => String(item.booking_id ?? "").trim() === candidate.booking_id,
+              );
+              if (!matched.length) {
+                lookup = await fetchBookings({
+                  booking_id: candidate.booking_id,
+                  status: "CANCELLED",
+                  limit,
+                });
+                matched = extractBookingItems(lookup.data).filter(
+                  (item) => String(item.booking_id ?? "").trim() === candidate.booking_id,
+                );
+              }
+
+              if (!matched.length) {
+                day.unconfirmed_missing += 1;
+                totals.unconfirmed_missing += 1;
+                if (options.logProgress !== false) {
+                  console.warn(
+                    `[sync:prod] date=${date} unconfirmed_missing booking_id=${candidate.booking_id}`,
+                  );
+                }
+                continue;
+              }
+
+              for (const freshItem of matched) {
+                const destPeriod = String(freshItem.date ?? "").slice(0, 7);
+                if (destPeriod && (await isPeriodLockedCached(destPeriod))) {
+                  continue;
+                }
+                reconciledItems.push(freshItem);
+              }
+            } catch (lookupError) {
+              day.error += 1;
+              totals.error += 1;
+              const msg = lookupError instanceof Error ? lookupError.message : "Reconcile lookup failed";
+              day.error_message = day.error_message ? `${day.error_message}; ${msg}` : msg;
+            }
+          }
+
+          if (reconciledItems.length > 0) {
+            const reconcileResult = await upsertItems(reconciledItems);
+            applyImportResult(day, totals, reconcileResult);
+            const actualReconciled = reconcileResult.inserted + reconcileResult.updated;
+            day.reconciled += actualReconciled;
+            totals.reconciled += actualReconciled;
+          }
+        }
+      }
     } catch (error) {
       day.error += 1;
       totals.error += 1;
@@ -122,7 +348,7 @@ export async function syncProductionListBookings(options: ProductionListBookings
       ? result.message || "Seluruh hari sinkronisasi AYO gagal."
       : undefined;
 
-  await writeMongoSyncLog({
+  await writeLog({
     type: options.type || "manual",
     status: allDaysFailed ? "failed" : totals.error ? "partial" : "success",
     message: result.message,
@@ -248,10 +474,13 @@ function logDailyProgress(day: ProductionSyncDayResult) {
     `[sync:prod] date=${day.date}`,
     `received=${day.received}`,
     `inserted=${day.inserted}`,
+    `updated=${day.updated}`,
     `duplicate=${day.duplicate}`,
     `error=${day.error}`,
   ];
 
+  if (day.reconciled > 0) parts.push(`reconciled=${day.reconciled}`);
+  if (day.unconfirmed_missing > 0) parts.push(`unconfirmed_missing=${day.unconfirmed_missing}`);
   if (day.warning) parts.push(`warning="${day.warning}"`);
   if (day.error_message) parts.push(`message="${day.error_message}"`);
 
@@ -261,16 +490,23 @@ function logDailyProgress(day: ProductionSyncDayResult) {
 function buildSyncMessage(totals: {
   total_received: number;
   inserted: number;
+  updated: number;
   duplicate: number;
+  reconciled: number;
+  unconfirmed_missing: number;
   warning_days: number;
 }) {
-  return [
+  const parts = [
     "daily split sync completed",
     `total received ${totals.total_received}`,
     `inserted ${totals.inserted}`,
+    `updated ${totals.updated}`,
     `duplicate ${totals.duplicate}`,
-    `warning days ${totals.warning_days}`,
-  ].join("; ");
+  ];
+  if (totals.reconciled > 0) parts.push(`reconciled ${totals.reconciled}`);
+  if (totals.unconfirmed_missing > 0) parts.push(`unconfirmed missing ${totals.unconfirmed_missing}`);
+  parts.push(`warning days ${totals.warning_days}`);
+  return parts.join("; ");
 }
 
 function listDateRange(startDate: string, endDate: string) {

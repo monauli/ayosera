@@ -39,7 +39,10 @@ type AyoResponse<T> = {
   signature?: string;
 };
 
-export const DEFAULT_LIST_BOOKINGS_LIMIT = 100;
+// AYO list-bookings supports limit up to at least 500; busy days with Internal
+// Use blocks exceed 100 rows (e.g. 104 on Dec 25, 102 on Jan 1), so 100 silently
+// truncated valid bookings and prevented missing-booking reconciliation.
+export const DEFAULT_LIST_BOOKINGS_LIMIT = 500;
 const PRODUCTION_HOST = "api.ayo.co.id";
 const PRODUCTION_PATH_PREFIX = "/api/v2/third-party";
 

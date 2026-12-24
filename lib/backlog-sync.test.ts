@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ayoBacklogDates, nextBacklogDate } from "./backlog-sync.ts";
+import { ayoBacklogDates, ayoUpcomingDates, nextBacklogDate } from "./backlog-sync.ts";
 
 test("backlog covers 1 Oct .. 7 Nov on 9 Nov and every date exactly once per rotation", () => {
   const seen: string[] = [];
@@ -26,4 +26,15 @@ test("nextBacklogDate walks the window and wraps", () => {
   assert.equal(nextBacklogDate("2026-11-09", "2026-10-23"), "2026-10-24");
   assert.equal(nextBacklogDate("2026-11-09", "2026-11-07"), "2026-10-01");
   assert.equal(nextBacklogDate("2026-11-09", "2026-09-30"), "2026-10-01");
+});
+
+test("ayoUpcomingDates rotates through the next 14 future days in contiguous slices", () => {
+  const seen: string[] = [];
+  for (let run = 0; run < 5; run++) seen.push(...ayoUpcomingDates("2026-12-24", run));
+  assert.equal(seen[0], "2026-12-25");
+  assert.equal(seen.at(-1), "2027-01-07");
+  assert.equal(seen.length, 14);
+  assert.equal(new Set(seen).size, 14);
+  assert.deepEqual(ayoUpcomingDates("2026-12-24", 0), ["2026-12-25", "2026-12-26", "2026-12-27"]);
+  assert.deepEqual(ayoUpcomingDates("2026-12-24", 5), ayoUpcomingDates("2026-12-24", 0));
 });

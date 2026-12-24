@@ -206,3 +206,38 @@ test("gagal membaca staging tetap fallback ke booking tanpa mengubah Olsera", as
   assert.equal(finding?.ayoRevenue, 150000);
   assert.equal(finding?.olseraRevenue, 150000);
 });
+
+test("staging aktif tetap mengecualikan payment event milik booking CANCELLED (konsisten dengan Dashboard & Omzet Ledger)", async () => {
+  const activeEv = paymentEvent("ACTIVE-1", "2026-12-23", 99000);
+  const cancelledEv = paymentEvent("CANCELLED-1", "2026-12-23", 99000);
+  const periods = {
+    "2026-06": { rows: 1421, total: 242895499, duplicate: 0, conflict: 0, validationStatus: "validated" as const },
+    "2026-07": { rows: 1359, total: 237491000, duplicate: 0, conflict: 0, validationStatus: "validated" as const },
+  };
+  const staging: CourtRevenueSourceContext["staging"] = {
+    activation: { findOne: async () => ({ _id: "ayo-payment-events-active", activeRunId: "run", activatedAt: new Date(), activatedBy: "test" }) },
+    runs: { findOne: async () => ({ _id: "run", periods, status: "active", createdAt: new Date(), updatedAt: new Date(), createdBy: "test" }) },
+    events: {
+      find: (filter) => ({
+        toArray: async () =>
+          filter.runId === "ayo-sync:rolling"
+            ? [activeEv, cancelledEv].map((ev) => ({ ...ev, runId: "ayo-sync:rolling", period: "2026-12", eventIdentity: ev.identity, payload: ev, fetchedAt: new Date() }))
+            : [],
+      }),
+    },
+  };
+  const { findings } = await loadCourtRevenueFindings("2026-12-23", "2026-12-23", {
+    ...context(
+      [
+        booking({ booking_id: "BK-ACTIVE-1", date: "2026-12-23", total_price: 99000, status: "SUCCESS" }),
+        booking({ booking_id: "BK-CANCELLED-1", date: "2026-12-23", total_price: 99000, status: "CANCELLED" }),
+      ],
+      [orderItem({ date: "2026-12-23", amount: 99000 })],
+    ),
+    staging,
+  });
+  const finding = findings.find((item) => item.courtKey === "Court No 1");
+  assert.equal(finding?.ayoRevenue, 99000);
+  assert.equal(finding?.sourceRefs.ayoBookingCount, 1);
+  assert.equal(finding?.status, "MATCH");
+});
