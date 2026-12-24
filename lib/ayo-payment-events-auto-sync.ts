@@ -137,22 +137,29 @@ export async function syncAyoPaymentEventsAutomatically(context: PaymentEventAut
     const aggregate = aggregatePaymentEvents(normalized.events);
     const run: Omit<AyoPaymentEventStagingRun, "updatedAt"> = { _id: PAYMENT_EVENT_SYNC_RUN_ID, periods: {}, status: "staging", createdAt: now, createdBy: "auto-sync" };
     await context.runs.updateOne({ _id: PAYMENT_EVENT_SYNC_RUN_ID }, { $setOnInsert: run, $set: { updatedAt: fetchedAt } }, { upsert: true });
-    // Backfill window historis (forceWindow) tidak boleh memundurkan checkpoint harian lastSuccessfulSyncAt.
+    // Backfill window historis (forceWindow) tidak boleh memundurkan checkpoint harian
+    // lastSuccessfulSyncAt maupun menimpa metrik ringkasan jendela rolling aktif.
     const shouldAdvanceCheckpoint = !context.forceWindow || !locked.lastSuccessfulSyncAt;
     await context.state.updateOne(
       { _id: PAYMENT_EVENT_SYNC_STATE_ID, runId },
       {
         $set: {
-          ...(shouldAdvanceCheckpoint ? { lastSuccessfulSyncAt: fetchedAt, periodStart: window.start, periodEnd: window.end } : {}),
-          rowsFetched: api.events.length,
-          inserted: plan.wouldInsert,
-          updated: plan.wouldUpdate,
-          removed,
-          unchanged: plan.unchanged,
-          duplicate: normalized.duplicates,
-          conflict: normalized.conflicts + plan.conflict,
-          invalid: normalized.invalid,
-          totalAmount: aggregate.totalAmount,
+          ...(shouldAdvanceCheckpoint
+            ? {
+                lastSuccessfulSyncAt: fetchedAt,
+                periodStart: window.start,
+                periodEnd: window.end,
+                rowsFetched: api.events.length,
+                inserted: plan.wouldInsert,
+                updated: plan.wouldUpdate,
+                removed,
+                unchanged: plan.unchanged,
+                duplicate: normalized.duplicates,
+                conflict: normalized.conflicts + plan.conflict,
+                invalid: normalized.invalid,
+                totalAmount: aggregate.totalAmount,
+              }
+            : {}),
           lastError: null,
           lockUntil: new Date(0),
           source: "ayo-report-transactions",

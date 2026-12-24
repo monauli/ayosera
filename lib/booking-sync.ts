@@ -284,23 +284,29 @@ export async function filterUnlockedBookingItems(
     return locked;
   };
 
-  const pairs = items.map((item) => ({ item, booking: normalizeBooking(item) }));
-  const ids = [...new Set(pairs.map((p) => p.booking.booking_id).filter(Boolean))];
+  const pairs = items.map((item) => {
+    const booking = normalizeBooking(item);
+    return {
+      item,
+      bookingId: booking.booking_id.trim(),
+      targetPeriod: booking.date.trim().slice(0, 7),
+    };
+  });
+  const ids = [...new Set(pairs.map((p) => p.bookingId).filter(Boolean))];
   const existingPeriods = ids.length ? await findExistingPeriods(ids) : new Map<string, string>();
 
   const writable: Record<string, unknown>[] = [];
   const lockedPeriods = new Set<string>();
   let skippedLocked = 0;
 
-  for (const { item, booking } of pairs) {
-    const existingPeriod = booking.booking_id ? existingPeriods.get(booking.booking_id) : undefined;
+  for (const { item, bookingId, targetPeriod } of pairs) {
+    const existingPeriod = bookingId ? existingPeriods.get(bookingId) : undefined;
     if (existingPeriod && (await isPeriodLockedCached(existingPeriod))) {
       lockedPeriods.add(existingPeriod);
       skippedLocked += 1;
       continue;
     }
 
-    const targetPeriod = booking.date ? booking.date.slice(0, 7) : "";
     if (targetPeriod && (await isPeriodLockedCached(targetPeriod))) {
       lockedPeriods.add(targetPeriod);
       skippedLocked += 1;

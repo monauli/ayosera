@@ -17,6 +17,7 @@ import { isCancelledTransaction } from "./revenue.ts";
 const INCOMPLETE_DAY_WARNING = "Possible incomplete day because received count reached limit.";
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const DEFAULT_MAX_RECONCILE_LOOKUPS_PER_DAY = 50;
+const RECONCILE_LOOKUP_CONCURRENCY = 3;
 
 export type ProductionSyncDayResult = {
   date: string;
@@ -241,7 +242,7 @@ export async function syncProductionListBookings(
         if (existingPeriod && (await isPeriodLockedCached(existingPeriod))) {
           continue;
         }
-        const itemPeriod = String(item.date ?? "").slice(0, 7);
+        const itemPeriod = String(item.date ?? "").trim().slice(0, 7);
         if (itemPeriod && (await isPeriodLockedCached(itemPeriod))) {
           continue;
         }
@@ -266,48 +267,76 @@ export async function syncProductionListBookings(
             );
           }
           const batch = missingCandidates.slice(0, maxReconcileLookups);
-          const reconciledItems: Record<string, unknown>[] = [];
+          type LookupOutcome =
+            | { kind: "matched"; items: Record<string, unknown>[] }
+            | { kind: "unconfirmed"; bookingId: string }
+            | { kind: "error"; message: string };
+          const outcomes = new Array<LookupOutcome>(batch.length);
+          let nextIndex = 0;
+          const workerCount = Math.min(RECONCILE_LOOKUP_CONCURRENCY, batch.length);
 
-          for (const candidate of batch) {
-            try {
-              let lookup = await fetchBookings({ booking_id: candidate.booking_id, limit });
-              let matched = extractBookingItems(lookup.data).filter(
-                (item) => String(item.booking_id ?? "").trim() === candidate.booking_id,
-              );
-              if (!matched.length) {
-                lookup = await fetchBookings({
-                  booking_id: candidate.booking_id,
-                  status: "CANCELLED",
-                  limit,
-                });
-                matched = extractBookingItems(lookup.data).filter(
-                  (item) => String(item.booking_id ?? "").trim() === candidate.booking_id,
+          await Promise.all(
+            Array.from({ length: workerCount }, async () => {
+              while (true) {
+                const index = nextIndex;
+                nextIndex += 1;
+                if (index >= batch.length) break;
+                const candidateId = batch[index].booking_id.trim();
+                try {
+                  let lookup = await fetchBookings({ booking_id: candidateId, limit });
+                  let matched = extractBookingItems(lookup.data).filter(
+                    (item) => String(item.booking_id ?? "").trim() === candidateId,
+                  );
+                  if (!matched.length) {
+                    lookup = await fetchBookings({
+                      booking_id: candidateId,
+                      status: "CANCELLED",
+                      limit,
+                    });
+                    matched = extractBookingItems(lookup.data).filter(
+                      (item) => String(item.booking_id ?? "").trim() === candidateId,
+                    );
+                  }
+                  if (!matched.length) {
+                    outcomes[index] = { kind: "unconfirmed", bookingId: candidateId };
+                    continue;
+                  }
+                  const unlocked: Record<string, unknown>[] = [];
+                  for (const freshItem of matched) {
+                    const destPeriod = String(freshItem.date ?? "").trim().slice(0, 7);
+                    if (destPeriod && (await isPeriodLockedCached(destPeriod))) {
+                      continue;
+                    }
+                    unlocked.push(freshItem);
+                  }
+                  outcomes[index] = { kind: "matched", items: unlocked };
+                } catch (lookupError) {
+                  outcomes[index] = {
+                    kind: "error",
+                    message: lookupError instanceof Error ? lookupError.message : "Reconcile lookup failed",
+                  };
+                }
+              }
+            }),
+          );
+
+          const reconciledItems: Record<string, unknown>[] = [];
+          for (const outcome of outcomes) {
+            if (!outcome) continue;
+            if (outcome.kind === "unconfirmed") {
+              day.unconfirmed_missing += 1;
+              totals.unconfirmed_missing += 1;
+              if (options.logProgress !== false) {
+                console.warn(
+                  `[sync:prod] date=${date} unconfirmed_missing booking_id=${outcome.bookingId}`,
                 );
               }
-
-              if (!matched.length) {
-                day.unconfirmed_missing += 1;
-                totals.unconfirmed_missing += 1;
-                if (options.logProgress !== false) {
-                  console.warn(
-                    `[sync:prod] date=${date} unconfirmed_missing booking_id=${candidate.booking_id}`,
-                  );
-                }
-                continue;
-              }
-
-              for (const freshItem of matched) {
-                const destPeriod = String(freshItem.date ?? "").slice(0, 7);
-                if (destPeriod && (await isPeriodLockedCached(destPeriod))) {
-                  continue;
-                }
-                reconciledItems.push(freshItem);
-              }
-            } catch (lookupError) {
+            } else if (outcome.kind === "error") {
               day.error += 1;
               totals.error += 1;
-              const msg = lookupError instanceof Error ? lookupError.message : "Reconcile lookup failed";
-              day.error_message = day.error_message ? `${day.error_message}; ${msg}` : msg;
+              day.error_message = day.error_message ? `${day.error_message}; ${outcome.message}` : outcome.message;
+            } else {
+              reconciledItems.push(...outcome.items);
             }
           }
 

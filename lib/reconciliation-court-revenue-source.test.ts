@@ -241,3 +241,56 @@ test("staging aktif tetap mengecualikan payment event milik booking CANCELLED (k
   assert.equal(finding?.sourceRefs.ayoBookingCount, 1);
   assert.equal(finding?.status, "MATCH");
 });
+
+test("staging aktif mengecualikan payment event milik booking CANCELLED yang tanggal mainnya di luar rentang [startDate, endDate]", async () => {
+  const activeEv = paymentEvent("ACTIVE-SAME", "2026-12-23", 99000);
+  const crossDateCancelledEv: AyoPaymentEvent = {
+    ...paymentEvent("CANCELLED-CROSS", "2026-12-30", 150000),
+    eventDate: new Date("2026-12-23T10:00:00Z"),
+  };
+  const periods = {
+    "2026-06": { rows: 1421, total: 242895499, duplicate: 0, conflict: 0, validationStatus: "validated" as const },
+    "2026-07": { rows: 1359, total: 237491000, duplicate: 0, conflict: 0, validationStatus: "validated" as const },
+  };
+  const allBookings = [
+    booking({ booking_id: "BK-ACTIVE-SAME", date: "2026-12-23", total_price: 99000, status: "SUCCESS" }),
+    booking({ booking_id: "BK-CANCELLED-CROSS", date: "2026-12-30", total_price: 150000, status: "CANCELLED" }),
+  ];
+  // Filter-aware fake bookings collection mirroring real MongoDB date vs booking_id queries.
+  const filterAwareBookings = {
+    find: (query: Record<string, unknown>) => ({
+      toArray: async () => {
+        if (query.date && typeof query.date === "object") {
+          const range = query.date as { $gte?: string; $lte?: string };
+          return allBookings.filter((b) => (!range.$gte || b.date >= range.$gte) && (!range.$lte || b.date <= range.$lte));
+        }
+        if (query.booking_id && typeof query.booking_id === "object") {
+          const ids = new Set((query.booking_id as { $in?: string[] }).$in ?? []);
+          return allBookings.filter((b) => ids.has(b.booking_id));
+        }
+        return allBookings;
+      },
+    }),
+  };
+  const staging: CourtRevenueSourceContext["staging"] = {
+    activation: { findOne: async () => ({ _id: "ayo-payment-events-active", activeRunId: "run", activatedAt: new Date(), activatedBy: "test" }) },
+    runs: { findOne: async () => ({ _id: "run", periods, status: "active", createdAt: new Date(), updatedAt: new Date(), createdBy: "test" }) },
+    events: {
+      find: (filter) => ({
+        toArray: async () =>
+          filter.runId === "ayo-sync:rolling"
+            ? [activeEv, crossDateCancelledEv].map((ev) => ({ ...ev, runId: "ayo-sync:rolling", period: "2026-12", eventIdentity: ev.identity, payload: ev, fetchedAt: new Date() }))
+            : [],
+      }),
+    },
+  };
+  const { findings } = await loadCourtRevenueFindings("2026-12-23", "2026-12-23", {
+    bookings: filterAwareBookings,
+    orderItems: fakeCollection([orderItem({ date: "2026-12-23", amount: 99000 })]),
+    staging,
+  });
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].date, "2026-12-23");
+  assert.equal(findings[0].ayoRevenue, 99000);
+  assert.equal(findings[0].status, "MATCH");
+});

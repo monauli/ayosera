@@ -265,3 +265,43 @@ test("fails closed and releases lock when isPeriodLocked throws during payment-e
   assert.equal(deletes, 0);
   assert.equal((sample.state.lockUntil as Date).getTime(), 0);
 });
+
+test("forceWindow historical backfill preserves rolling checkpoint summary metrics in sync state", async () => {
+  const rollingAt = new Date("2026-12-24T06:14:17Z");
+  const sample = fake({
+    state: {
+      lastSuccessfulSyncAt: rollingAt,
+      periodStart: "2026-12-17",
+      periodEnd: "2026-12-24",
+      rowsFetched: 257,
+      totalAmount: 39_846_500,
+      inserted: 2,
+      updated: 1,
+      removed: 0,
+      unchanged: 254,
+    },
+    fetch: async () => ({
+      events: [event(99, "RP-HIST", 500_000)],
+      expectedTotalTransaction: 1,
+      expectedTotal: 500_000,
+    }),
+  });
+
+  const result = await syncAyoPaymentEventsAutomatically({
+    ...sample.context,
+    forceWindow: { start: "2026-11-01", end: "2026-11-06" },
+  });
+
+  assert.equal(result.skipped, false);
+  if (!result.skipped) {
+    assert.equal(result.rowsFetched, 1);
+    assert.equal(result.totalAmount, 500_000);
+  }
+  assert.equal((sample.state.lastSuccessfulSyncAt as Date).toISOString(), rollingAt.toISOString());
+  assert.equal(sample.state.periodStart, "2026-12-17");
+  assert.equal(sample.state.periodEnd, "2026-12-24");
+  assert.equal(sample.state.rowsFetched, 257);
+  assert.equal(sample.state.totalAmount, 39_846_500);
+  assert.equal(sample.state.unchanged, 254);
+  assert.equal((sample.state.lockUntil as Date).getTime(), 0);
+});

@@ -85,11 +85,12 @@ test("integrity: reconciliation-runner tidak memiliki konflik $setOnInsert + $in
   assert.doesNotMatch(setOnInsertBlock, /occurrenceCount/);
 });
 
-test("period-lock: financial step, financial cron, import addon, dan webhook AYO memeriksa kunci periode", async () => {
-  const [stepSrc, finCronSrc, addonSrc, webhookSrc] = await Promise.all([
+test("period-lock: financial step, financial cron, import addon, manual sync, dan webhook AYO memeriksa kunci periode", async () => {
+  const [stepSrc, finCronSrc, addonSrc, syncSrc, webhookSrc] = await Promise.all([
     readFile(new URL("../app/api/olsera/financial/sync/step/route.ts", import.meta.url), "utf8"),
     readFile(new URL("./cron-olsera-financial.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/api/transactions/addons/import/route.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/api/sync/route.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/api/webhooks/ayo/route.ts", import.meta.url), "utf8"),
   ]);
   assert.match(stepSrc, /assertOmzetPeriodNotLocked/);
@@ -97,6 +98,9 @@ test("period-lock: financial step, financial cron, import addon, dan webhook AYO
   assert.match(finCronSrc, /period-locked/);
   assert.match(addonSrc, /assertOmzetPeriodNotLocked/);
   assert.match(addonSrc, /status:\s*423/);
+  assert.match(syncSrc, /const lockStart = filters\.start_date \|\| filters\.date \|\| filters\.end_date;/);
+  assert.match(syncSrc, /const lockEnd = filters\.end_date \|\| filters\.date \|\| filters\.start_date;/);
+  assert.match(syncSrc, /assertOmzetRangeNotLocked\(currentStoreId\(\), lockStart, lockEnd\)/);
   const filterIdx = webhookSrc.indexOf("filterUnlockedBookingItems(items)");
   const syncIdx = webhookSrc.indexOf("syncBookingItems(writable,");
   assert.ok(filterIdx > 0 && syncIdx > filterIdx, "webhook AYO wajib memfilter periode terkunci sebelum syncBookingItems");

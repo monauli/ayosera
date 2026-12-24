@@ -58,15 +58,14 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "start_date must be before or equal to end_date" }, { status: 400 });
     }
 
-    // Tolak tulis ke periode omzet yang sudah dikunci — rentang eksplisit
-    // (start_date/end_date) diprioritaskan, fallback ke `date` tunggal bila
-    // itu satu-satunya sinyal tanggal yang dikirim. Query tanpa tanggal sama
-    // sekali (mis. booking_id saja) tidak bisa dipetakan ke periode, jadi
-    // tidak dicek di sini.
-    if (filters.start_date && filters.end_date) {
-      await assertOmzetRangeNotLocked(currentStoreId(), filters.start_date, filters.end_date);
-    } else if (filters.date) {
-      await assertOmzetRangeNotLocked(currentStoreId(), filters.date, filters.date);
+    // Tolak tulis ke periode omzet yang sudah dikunci — dukung rentang eksplisit
+    // penuh, satu sisi (start_date atau end_date saja), maupun `date` tunggal.
+    // Query tanpa tanggal sama sekali (mis. booking_id saja) tidak bisa dipetakan
+    // ke periode, jadi tidak dicek di sini.
+    const lockStart = filters.start_date || filters.date || filters.end_date;
+    const lockEnd = filters.end_date || filters.date || filters.start_date;
+    if (lockStart && lockEnd) {
+      await assertOmzetRangeNotLocked(currentStoreId(), lockStart, lockEnd);
     }
 
     const result = await syncProductionListBookings({

@@ -515,4 +515,66 @@ test("filterUnlockedBookingItems blocks writes into or moves out of locked omzet
       ),
     /Mongo transient error/,
   );
+
+  // Whitespace around booking_id or date must not bypass locked-period checks.
+  const paddedRes = await filterUnlockedBookingItems(
+    [
+      { booking_id: " BK-MOVE-OUT ", date: "2026-12-30", status: "SUCCESS" },
+      { booking_id: "BK-PADDED-DATE", date: " 2026-11-15 ", status: "SUCCESS" },
+      { booking_id: " BK-OPEN ", date: " 2026-12-30 ", status: "SUCCESS" },
+    ],
+    {
+      findExistingBookingPeriods: async (ids) => {
+        assert.ok(ids.includes("BK-MOVE-OUT"), "booking_id must be trimmed before DB lookup");
+        return existing;
+      },
+      isPeriodLocked: async (period) => locked.has(period),
+    },
+  );
+  assert.deepEqual(
+    paddedRes.writable.map((item) => String(item.booking_id).trim()),
+    ["BK-OPEN"],
+  );
+  assert.equal(paddedRes.skippedLocked, 2);
+  assert.deepEqual(paddedRes.lockedPeriods, ["2026-10", "2026-11"]);
+});
+
+test("reconcileMissing runs lookups with bounded concurrency (<=3) and preserves deterministic upsert order", async () => {
+  const candidates = ["BK-1", "BK-2", "BK-3", "BK-4", "BK-5", "BK-6"];
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  const harness = createHarness({
+    dbBookings: candidates.map((id) => ({ booking_id: id, date: "2026-12-23", status: "SUCCESS" })),
+    liveByDate: { "2026-12-23": [] },
+    liveById: Object.fromEntries(
+      candidates.map((id) => [id, [{ booking_id: id, date: "2026-12-30", status: "SUCCESS" }]]),
+    ),
+  });
+
+  const baseFetch = harness.deps.fetchAyoBookings!;
+  const result = await syncProductionListBookings(
+    { date: "2026-12-23", logProgress: false },
+    {
+      ...harness.deps,
+      fetchAyoBookings: async (filters) => {
+        if (filters?.booking_id) {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          // Vary latency in reverse order so out-of-order completion still yields deterministic output order.
+          const idx = Number(filters.booking_id.split("-")[1] ?? 1);
+          await new Promise((resolve) => setTimeout(resolve, (7 - idx) * 8));
+          inFlight -= 1;
+        }
+        return baseFetch(filters);
+      },
+    },
+  );
+
+  assert.equal(result.reconciled, 6);
+  assert.ok(maxInFlight >= 2 && maxInFlight <= 3, `expected bounded concurrency in [2..3], got ${maxInFlight}`);
+  assert.deepEqual(
+    harness.upsertedBatches[1].map((item) => item.booking_id),
+    candidates,
+  );
 });

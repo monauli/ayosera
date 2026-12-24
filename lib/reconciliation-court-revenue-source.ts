@@ -76,9 +76,24 @@ export async function loadCourtRevenueFindings(
   const ayoBySlot = new Map<string, SideAccumulator>();
   if (validated) {
     // Konsisten dengan Dashboard & Omzet Ledger: payment event milik booking
-    // yang sudah dibatalkan tidak dihitung sebagai omzet AYO.
+    // yang sudah dibatalkan tidak dihitung sebagai omzet AYO — termasuk booking
+    // yang tanggal mainnya di luar [startDate, endDate] (mis. bayar hari ini untuk
+    // minggu depan atau di-reschedule lalu dibatalkan).
+    const seenBookingIds = new Set(bookingRows.map((booking) => booking.booking_id));
+    const extraEventBookingIds = [
+      ...new Set(
+        validated.events
+          .map((event) => event.bookingId)
+          .filter((id) => id.startsWith("BK") && !seenBookingIds.has(id)),
+      ),
+    ];
+    const extraBookings = extraEventBookingIds.length
+      ? await bookings.find({ booking_id: { $in: extraEventBookingIds } }).toArray()
+      : [];
     const cancelledBookingIds = new Set(
-      bookingRows.filter((booking) => isCancelledTransaction(booking)).map((booking) => booking.booking_id),
+      [...bookingRows, ...extraBookings]
+        .filter((booking) => isCancelledTransaction(booking))
+        .map((booking) => booking.booking_id),
     );
     // A payment event is idempotent by its business identity, never bookingId.
     const events = new Map(
