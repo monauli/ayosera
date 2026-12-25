@@ -48,7 +48,7 @@ const MAX_ATTEMPTS_PER_ACCOUNT = 3;
  * timeout cron-job.org memang >= 60 detik; itu belum pernah diverifikasi dan
  * TIDAK diasumsikan di sini.
  */
-export const FINANCIAL_INVOCATION_TIME_BUDGET_MS = 25_000;
+export const FINANCIAL_INVOCATION_TIME_BUDGET_MS = 150_000;
 
 /**
  * Phase 3C.5.1 — HARDENING: `now() >= deadlineAt` saja TIDAK CUKUP. Sebuah

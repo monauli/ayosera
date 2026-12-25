@@ -1,6 +1,6 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import {
   detectReportPeriod,
   extractEmbeddedJpegPages,
@@ -88,8 +88,13 @@ function findLabel(lines: readonly MappingLine[], pattern: RegExp): MappingLine 
   return line;
 }
 
-test("PDF scan dengan satu JPEG full-page mengembalikan gambar asli per halaman", async () => {
-  const bytes = new Uint8Array(readFileSync("tmp/fixtures/keuangan/keuangan/Laporan Keuangan 0226.pdf"));
+test("PDF scan dengan satu JPEG full-page mengembalikan gambar asli per halaman", async (t) => {
+  const fixturePath = "tmp/fixtures/keuangan/keuangan/Laporan Keuangan 0226.pdf";
+  if (!existsSync(fixturePath)) {
+    t.skip("Fixture PDF lokal di tmp/ tidak ikut di-commit ke repositori publik");
+    return;
+  }
+  const bytes = new Uint8Array(readFileSync(fixturePath));
   const images = await extractEmbeddedJpegPages(bytes);
 
   assert.deepEqual(
@@ -103,8 +108,13 @@ test("PDF scan dengan satu JPEG full-page mengembalikan gambar asli per halaman"
   assert.ok(images.every((image) => image !== null && image.data.length > 1_000_000));
 });
 
-test("PDF scan compressed dengan Flate lalu JPEG juga mengembalikan gambar asli", async () => {
-  const bytes = new Uint8Array(readFileSync("tmp/fixtures/keuangan/Laporan Keuangan 0226_compressed.pdf"));
+test("PDF scan compressed dengan Flate lalu JPEG juga mengembalikan gambar asli", async (t) => {
+  const fixturePath = "tmp/fixtures/keuangan/Laporan Keuangan 0226_compressed.pdf";
+  if (!existsSync(fixturePath)) {
+    t.skip("Fixture PDF lokal di tmp/ tidak ikut di-commit ke repositori publik");
+    return;
+  }
+  const bytes = new Uint8Array(readFileSync(fixturePath));
   const images = await extractEmbeddedJpegPages(bytes);
 
   assert.deepEqual(

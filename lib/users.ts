@@ -1,5 +1,5 @@
 import type { ObjectId } from "mongodb";
-import { APP_MODULES } from "@/lib/auth";
+import { APP_MODULES, resolveAppRole } from "@/lib/app-modules";
 
 export { USERNAME_REGEX, usernameFromEmail } from "@/lib/username";
 
@@ -17,7 +17,7 @@ export type UserDoc = {
 };
 
 export function toPublicUser(doc: UserDoc) {
-  const role = doc.role === "admin" || doc.role === "supervisor" ? "supervisor" : "user";
+  const role = resolveAppRole(doc.email, doc.role);
   return {
     id: doc._id.toHexString(),
     email: doc.email,

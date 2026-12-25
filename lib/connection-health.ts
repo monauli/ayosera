@@ -161,14 +161,24 @@ export async function getAyoPaymentEventsHealth(now = new Date()): Promise<Modul
 
 export async function getOlseraSalesHealth(now = new Date()): Promise<ModuleHealth> {
   return withMongo(async () => {
-    const { olseraSyncLog } = await collections();
-    const [lastLog, lastSuccess] = await Promise.all([
+    const { olseraSyncLog, olseraSyncState } = await collections();
+    const [lastLog, lastSuccess, syncState] = await Promise.all([
       olseraSyncLog.find().sort({ startedAt: -1 }).limit(1).next(),
       olseraSyncLog.find({ status: { $in: ["success", "partial"] } }).sort({ startedAt: -1 }).limit(1).next(),
+      olseraSyncState?.findOne ? olseraSyncState.findOne({ _id: "olsera" }) : Promise.resolve(null),
     ]);
+    // auditAndSyncOlseraDay memperbarui olsera_sync_state.updatedAt saat action="match"
+    // tanpa menambah baris olsera_sync_log; pakai timestamp terbaru antara keduanya agar
+    // hari sepi tanpa order baru tidak memicu alarm palsu SINKRONISASI_MACET.
+    const logSuccessAt = lastSuccess?.startedAt ?? null;
+    const stateUpdatedAt = syncState?.updatedAt ? new Date(syncState.updatedAt) : null;
+    const effectiveSuccessAt =
+      logSuccessAt && stateUpdatedAt
+        ? (stateUpdatedAt.getTime() > logSuccessAt.getTime() ? stateUpdatedAt : logSuccessAt)
+        : (stateUpdatedAt ?? logSuccessAt);
     return buildModuleHealth("olsera-sales", "Olsera Sales", {
-      lastSuccessfulSyncAt: lastSuccess?.startedAt ?? null,
-      lastAttemptAt: lastLog?.startedAt ?? null,
+      lastSuccessfulSyncAt: effectiveSuccessAt,
+      lastAttemptAt: lastLog?.startedAt ?? effectiveSuccessAt,
       lastError: lastLog?.errorMessage ?? null,
       now,
     });

@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
 import { z } from "zod";
-import { APP_MODULES, auth, requireSupervisor } from "@/lib/auth";
+import { APP_MODULES, resolveAppRole } from "@/lib/app-modules";
+import { auth, requireSupervisor } from "@/lib/auth";
 import { getDb } from "@/lib/mongodb";
 import { toPublicUser, USERNAME_REGEX, type UserDoc } from "@/lib/users";
 
@@ -49,12 +50,19 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     if (!target) return NextResponse.json({ error: "Pengguna tidak ditemukan." }, { status: 404 });
 
     const isSelf = id === supervisor.id;
-    const targetIsSupervisor = target.role === "admin" || target.role === "supervisor";
+    const targetIsSupervisor = resolveAppRole(target.email, target.role) === "supervisor";
 
     if (body.disabled === true && (isSelf || targetIsSupervisor)) {
       return NextResponse.json(
         { error: "Akun supervisor (termasuk akun Anda sendiri) tidak dapat dinonaktifkan." },
         { status: 400 },
+      );
+    }
+
+    if (body.password && !isSelf && targetIsSupervisor) {
+      return NextResponse.json(
+        { error: "Password akun supervisor lain tidak dapat diubah dari sini." },
+        { status: 403 },
       );
     }
 
@@ -119,7 +127,7 @@ export async function DELETE(_request: Request, { params }: { params: Promise<{ 
     const users = db.collection<UserDoc>("user");
     const target = await users.findOne({ _id: oid });
     if (!target) return NextResponse.json({ error: "Pengguna tidak ditemukan." }, { status: 404 });
-    if (target.role === "admin" || target.role === "supervisor") {
+    if (resolveAppRole(target.email, target.role) === "supervisor") {
       return NextResponse.json({ error: "Akun supervisor tidak dapat dihapus dari sini." }, { status: 400 });
     }
 

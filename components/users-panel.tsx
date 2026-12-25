@@ -10,6 +10,7 @@ const MODULE_OPTIONS = [
   { value: "dasbor", label: "Dasbor" },
   { value: "transaksi", label: "Transaksi" },
   { value: "olsera", label: "Olsera" },
+  { value: "mapping", label: "Mapping" },
   { value: "webhook", label: "Webhook" },
   { value: "audit", label: "Audit & Sinkronisasi" },
   { value: "kunci-rekonsiliasi-omset", label: "Kunci Rekonsiliasi Omset" },
@@ -53,6 +54,11 @@ export function UsersPanel({ currentUserId }: { currentUserId: string; isSupervi
   // Reset password (acak) — hasil ditampilkan SEKALI di sini, tidak pernah disimpan di state lain.
   const [resetBusyId, setResetBusyId] = useState<string | null>(null);
   const [revealedPassword, setRevealedPassword] = useState<{ email: string; password: string } | null>(null);
+
+  // Ganti password sendiri (untuk akun yang sedang login, termasuk supervisor utama).
+  const [selfPwdOpen, setSelfPwdOpen] = useState(false);
+  const [selfPwdNew, setSelfPwdNew] = useState("");
+  const [selfPwdConfirm, setSelfPwdConfirm] = useState("");
 
   const loadUsers = useCallback(async () => {
     setLoading(true);
@@ -347,7 +353,22 @@ export function UsersPanel({ currentUserId }: { currentUserId: string; isSupervi
                         </Badge>
                       </td>
                       <td className="px-2 py-3 text-right">
-                        {user.role !== "supervisor" && (
+                        {user.id === currentUserId ? (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                              setSelfPwdOpen((open) => !open);
+                              setSelfPwdNew("");
+                              setSelfPwdConfirm("");
+                              setError("");
+                              setMessage("");
+                            }}
+                          >
+                            <KeyRound className="h-4 w-4" />
+                            Ganti Kata Sandi
+                          </Button>
+                        ) : user.role !== "supervisor" ? (
                           <div className="inline-flex items-center gap-1">
                             <Button
                               variant="outline"
@@ -391,7 +412,7 @@ export function UsersPanel({ currentUserId }: { currentUserId: string; isSupervi
                               <Trash2 className="h-4 w-4 text-red-600" />
                             </Button>
                           </div>
-                        )}
+                        ) : null}
                       </td>
                     </tr>
                   ))
@@ -405,6 +426,56 @@ export function UsersPanel({ currentUserId }: { currentUserId: string; isSupervi
               </tbody>
             </table>
           </div>
+
+          {selfPwdOpen && (
+            <div className="mt-4 rounded-xl border border-white/10 bg-white/[0.04] p-4">
+              <p className="mb-3 text-sm font-medium text-slate-100">Ganti Kata Sandi Akun Anda</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  type="password"
+                  placeholder="Kata sandi baru (minimal 8 karakter)"
+                  aria-label="Kata sandi baru"
+                  className="w-[260px]"
+                  value={selfPwdNew}
+                  onChange={(event) => setSelfPwdNew(event.target.value)}
+                />
+                <Input
+                  type="password"
+                  placeholder="Ulangi kata sandi baru"
+                  aria-label="Ulangi kata sandi baru"
+                  className="w-[260px]"
+                  value={selfPwdConfirm}
+                  onChange={(event) => setSelfPwdConfirm(event.target.value)}
+                />
+                <Button
+                  disabled={saving || selfPwdNew.length < 8 || selfPwdNew !== selfPwdConfirm}
+                  onClick={async () => {
+                    const ok = await patchUser(
+                      currentUserId,
+                      { password: selfPwdNew },
+                      "Kata sandi Anda berhasil diperbarui.",
+                    );
+                    if (ok) {
+                      setSelfPwdNew("");
+                      setSelfPwdConfirm("");
+                      setSelfPwdOpen(false);
+                    }
+                  }}
+                >
+                  {saving ? "Menyimpan" : "Simpan Kata Sandi"}
+                </Button>
+                <Button variant="outline" onClick={() => setSelfPwdOpen(false)}>
+                  Batal
+                </Button>
+              </div>
+              {selfPwdNew.length > 0 && selfPwdNew.length < 8 && (
+                <p className="mt-2 text-xs text-red-500">Kata sandi minimal 8 karakter.</p>
+              )}
+              {selfPwdConfirm.length > 0 && selfPwdNew !== selfPwdConfirm && (
+                <p className="mt-2 text-xs text-red-500">Konfirmasi kata sandi belum sama.</p>
+              )}
+            </div>
+          )}
 
           {editId && (
             <div className="mt-4 rounded-xl border border-white/10 bg-white/[0.04] p-4">

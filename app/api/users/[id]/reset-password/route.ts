@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
+import { resolveAppRole } from "@/lib/app-modules";
 import { auth, requireSupervisor } from "@/lib/auth";
 import { getDb } from "@/lib/mongodb";
 import { generatePassword } from "@/lib/password-generator";
@@ -23,6 +24,13 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
     const users = db.collection<UserDoc>("user");
     const target = await users.findOne({ _id: oid });
     if (!target) return NextResponse.json({ error: "Pengguna tidak ditemukan." }, { status: 404 });
+
+    if (id !== supervisor.id && resolveAppRole(target.email, target.role) === "supervisor") {
+      return NextResponse.json(
+        { error: "Password akun supervisor lain tidak dapat direset dari sini." },
+        { status: 403 },
+      );
+    }
 
     const newPassword = generatePassword();
     // Hash lewat pola yang sama dengan PATCH /api/users/[id] (satu-satunya

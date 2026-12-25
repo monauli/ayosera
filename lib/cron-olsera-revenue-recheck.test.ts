@@ -116,7 +116,7 @@ mock.module("@/lib/olsera-financial-store", {
 // FINANCIAL_INVOCATION_TIME_BUDGET_MS dan FINANCIAL_MIN_REMAINING_MS_TO_START_WORK
 // harus SAMA dengan production (lib/olsera-financial-sync.ts) — modul ini
 // di-mock UTUH, jadi tanpa entri ini deadlineAt/guard jadi NaN.
-const FINANCIAL_INVOCATION_TIME_BUDGET_MS = 25_000;
+const FINANCIAL_INVOCATION_TIME_BUDGET_MS = 150_000;
 const FINANCIAL_MIN_REMAINING_MS_TO_START_WORK = 13_000;
 mock.module("@/lib/olsera-financial-sync", {
   namedExports: {
@@ -317,9 +317,9 @@ test("ronde LAMA yang masih berjalan dengan daftar 9 akun tetap memakai daftar d
 
   const res = await runOlseraRevenueRecheckCron("Bearer test-secret");
 
-  assert.equal(res.body.status, "in-progress");
+  assert.equal(res.body.status, "round-complete");
   assert.equal(res.body.accountsTotal, 9, "ronde berjalan tetap 9 akun, tidak diganti jadi 85 di tengah jalan");
-  assert.deepEqual(getLedgerDetailMock.mock.calls.map((call) => call.arguments[1]), legacyNine.slice(4, 4 + REVENUE_RECHECK_SLOTS_PER_INVOCATION));
+  assert.deepEqual(getLedgerDetailMock.mock.calls.map((call) => call.arguments[1]), legacyNine.slice(4));
 });
 
 test("ronde MID-CURSOR tetap dilanjutkan — gerbang 24 jam hanya berlaku untuk MULAI ronde baru", async () => {

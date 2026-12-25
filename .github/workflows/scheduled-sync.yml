@@ -23,12 +23,12 @@ on:
     - cron: "5 17 * * *"
     # 00:35, 06:35, 12:35, 18:35 WIB (tiap 6 jam): sync transaksi & payment events AYO + rotasi backlog/upcoming
     - cron: "35 17,23,5,11 * * *"
-    # 00:20, 08:20, 16:20 WIB (tiap 8 jam): sync penjualan Olsera + rotating backlog audit
-    - cron: "20 17,1,9 * * *"
+    # 02:20, 10:20, 18:20 WIB (tiap 8 jam, terpisah >2 jam dari inventori agar lock tidak bentrok): sync penjualan Olsera + rotating backlog audit
+    - cron: "20 19,3,11 * * *"
     # 00:10, 06:10, 12:10, 18:10 WIB (tiap 6 jam): sync laporan keuangan Olsera
     - cron: "10 17,23,5,11 * * *"
-    # 06:45, 14:45, 22:45 WIB (tiap 8 jam): cek ulang perubahan akun pendapatan Olsera
-    - cron: "45 23,7,15 * * *"
+    # 03:45, 11:45, 19:45 WIB (tiap 8 jam, terpisah >2,5 jam dari keuangan): cek ulang perubahan akun pendapatan Olsera
+    - cron: "45 20,4,12 * * *"
     # Minggu 02:00 WIB (Sabtu 19:00 UTC): audit integritas data mingguan
     - cron: "0 19 * * 6"
 
@@ -73,9 +73,9 @@ jobs:
               "0 0 * * *") METHOD="GET"; TARGET="/api/cron/olsera/token-refresh" ;;
               "5 17 * * *") METHOD="POST"; TARGET="/api/cron/olsera/inventory" ;;
               "35 17,23,5,11 * * *") METHOD="GET"; TARGET="/api/cron/sync" ;;
-              "20 17,1,9 * * *") METHOD="POST"; TARGET="/api/cron/olsera/sales" ;;
+              "20 19,3,11 * * *") METHOD="POST"; TARGET="/api/cron/olsera/sales" ;;
               "10 17,23,5,11 * * *") METHOD="POST"; TARGET="/api/cron/olsera/financial" ;;
-              "45 23,7,15 * * *") METHOD="POST"; TARGET="/api/cron/olsera/financial/revenue-recheck" ;;
+              "45 20,4,12 * * *") METHOD="POST"; TARGET="/api/cron/olsera/financial/revenue-recheck" ;;
               "0 19 * * 6") METHOD="POST"; TARGET="/api/cron/integration-audit" ;;
             esac
           fi
@@ -93,6 +93,10 @@ jobs:
           echo "HTTP $HTTP_CODE"
           cat response.json
           echo ""
+          if [ "$HTTP_CODE" -eq 409 ]; then
+            echo "Sinkronisasi lain sedang memegang lock (HTTP 409) — dilewati aman, dilanjutkan jadwal berikutnya."
+            exit 0
+          fi
           if [ "$HTTP_CODE" -ge 400 ]; then
             echo "Scheduled job failed with HTTP $HTTP_CODE"
             exit 1

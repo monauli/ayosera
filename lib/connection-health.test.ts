@@ -310,7 +310,7 @@ test("getOlseraFinancialHealth: error terakhir -> BERMASALAH", async () => {
 // --- Stale-running detection (insiden Agustus 2026: run macet 2+ hari tetap TERHUBUNG
 // karena tidak ada lastError eksplisit) — reuse isFinancialSyncRunStale, ambang 4 jam. ---
 
-test("getOlseraFinancialHealth: run 'running' >4 jam tanpa progres (updatedAt basi) -> BERMASALAH + SINKRONISASI_MACET, pesan sebut periode", async () => {
+test("getOlseraFinancialHealth: run 'running' >16 jam tanpa progres (updatedAt basi) -> BERMASALAH + SINKRONISASI_MACET, pesan sebut periode", async () => {
   fakeCollections = {
     olseraFinancialSyncLogs: new FakeCollection([
       {
@@ -319,7 +319,7 @@ test("getOlseraFinancialHealth: run 'running' >4 jam tanpa progres (updatedAt ba
         finalized: false,
         accountCursor: 12,
         startedAt: new Date("2026-08-06T09:00:00Z"),
-        updatedAt: new Date("2026-08-09T05:00:00Z"), // 5 jam sebelum NOW -> stale (ambang 4 jam)
+        updatedAt: new Date("2026-08-08T16:00:00Z"), // 18 jam sebelum NOW -> stale (ambang 16 jam)
         completedAt: null,
         errorMessage: null,
       },
@@ -329,7 +329,7 @@ test("getOlseraFinancialHealth: run 'running' >4 jam tanpa progres (updatedAt ba
   assert.equal(result.status, "BERMASALAH");
   assert.equal(result.issue, "SINKRONISASI_MACET");
   assert.match(result.lastError ?? "", /2026-08/);
-  assert.match(result.lastError ?? "", />4 jam tanpa progres/);
+  assert.match(result.lastError ?? "", />16 jam tanpa progres/);
 });
 
 test("getOlseraFinancialHealth: run 'running' baru saja update (progres aktif) -> tetap TERHUBUNG", async () => {

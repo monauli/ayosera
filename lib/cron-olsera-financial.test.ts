@@ -66,7 +66,7 @@ const stepFinancialSyncMock = mock.fn(async (_runId: string) => fakeRun({ accoun
 // — modul ini di-mock UTUH, jadi tanpa entri ini import-nya di
 // lib/cron-olsera-financial.ts akan `undefined` dan deadlineAt/guard jadi NaN
 // (Phase 3C.5 / 3C.5.1).
-const FINANCIAL_INVOCATION_TIME_BUDGET_MS = 25_000;
+const FINANCIAL_INVOCATION_TIME_BUDGET_MS = 150_000;
 const FINANCIAL_MIN_REMAINING_MS_TO_START_WORK = 13_000; // FINANCIAL_REQUEST_TIMEOUT_MS(10_000) + FINANCIAL_ACCOUNT_START_SAFETY_MARGIN_MS(3_000)
 mock.module("@/lib/olsera-financial-sync", {
   namedExports: {
@@ -169,7 +169,7 @@ test("3) partial-progress saat batas jumlah step (MAX_STEPS_PER_REQUEST) tercapa
   assert.equal(res.body.status, "partial-progress");
   assert.equal(res.body.completed, false);
   assert.ok(typeof res.body.stepsExecuted === "number");
-  assert.ok((res.body.stepsExecuted as number) <= 8, "jumlah step per request harus dibatasi eksplisit");
+  assert.ok((res.body.stepsExecuted as number) <= 25, "jumlah step per request harus dibatasi eksplisit");
   assert.equal(stepFinancialSyncMock.mock.callCount(), res.body.stepsExecuted);
 });
 
@@ -492,7 +492,7 @@ test("isFinancialSyncRunStale: running yang masih fresh (baru diupdate) -> TIDAK
 
 test("isFinancialSyncRunStale: running yang sudah lewat ambang (beberapa jam tanpa progres) -> stale — Test 8", () => {
   const now = new Date("2026-08-09T00:00:00Z");
-  assert.equal(isFinancialSyncRunStale({ status: "running", finalized: false, updatedAt: new Date(now.getTime() - 5 * HOUR_MS), completedAt: null }, now), true);
+  assert.equal(isFinancialSyncRunStale({ status: "running", finalized: false, updatedAt: new Date(now.getTime() - 17 * HOUR_MS), completedAt: null }, now), true);
 });
 
 test("isFinancialSyncRunStale: status success/partial-final TIDAK PERNAH dianggap 'stale running' (label ini hanya utk running/partial-belum-final)", () => {
@@ -538,7 +538,7 @@ test("Test G: mode manual (year/month eksplisit) HANYA memanggil getFinancialSyn
 
 test("staleRunningDetected: run current 'running' sudah lewat ambang stale -> tetap di-resume (BUKAN direset/dihapus), response menandai stale=true", async () => {
   resetAll();
-  const staleUpdatedAt = new Date(Date.now() - 5 * HOUR_MS);
+  const staleUpdatedAt = new Date(Date.now() - 17 * HOUR_MS);
   getFinancialSyncLogForPeriodMock.mock.mockImplementation(async (period: string) =>
     period === "2026-07"
       ? fakeRun({ status: "running", phase: "ledger-details", finalized: false, updatedAt: staleUpdatedAt, accountCursor: 4 })

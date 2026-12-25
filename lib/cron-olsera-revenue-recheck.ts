@@ -105,7 +105,7 @@ function isConnectionExpiredError(error: unknown): boolean {
  * 4 akun termasuk dua terberat terukur 12,8 s di cron utama (telemetry
  * 2026-09-02T19:19:29Z), masih di bawah batas mulai 12 s untuk akun ke-4.
  */
-export const REVENUE_RECHECK_SLOTS_PER_INVOCATION = 4;
+export const REVENUE_RECHECK_SLOTS_PER_INVOCATION = 25;
 
 /** Jeda minimum antar MULAI ronde baru. TIDAK menunda ronde yang SUDAH berjalan (lihat isRoundInProgress) — itu selalu dilanjutkan invocation berikutnya, apa pun umurnya. */
 export const REVENUE_RECHECK_ROUND_INTERVAL_MS = 24 * 60 * 60 * 1000;

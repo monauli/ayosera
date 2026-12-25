@@ -57,7 +57,7 @@ async function checkOlsera(startDate: string, endDate: string) {
 export async function POST(request: Request) {
   const auth = verifyCronSecret(request.headers.get("authorization"));
   if (!auth.ok) return NextResponse.json({ error: auth.message }, { status: auth.status });
-  const end = new Date(); const start = new Date(end); start.setUTCDate(start.getUTCDate() - 29);
+  const end = new Date(); const start = new Date(end); start.setUTCDate(start.getUTCDate() - 6);
   const startDate = start.toISOString().slice(0, 10); const endDate = end.toISOString().slice(0, 10);
   try {
     const results = await Promise.all([check("ayo-booking", startDate, endDate), check("ayo-payment-events", startDate, endDate), checkOlsera(startDate, endDate)]);

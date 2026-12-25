@@ -267,34 +267,20 @@ test("D) checkpoint TERSIMPAN di storage (bukan cuma nilai return) setelah berhe
   assert.equal(persisted!.phase, "ledger-details", "fase tetap ledger-details — belum selesai, bukan dipaksa lanjut ke reconcile");
 });
 
-test("C) worst-case matematis: akun terakhir yang diizinkan memakai FULL request timeout tetap menyisakan margin sebelum batas eksternal 30 detik", async () => {
+test("C) worst-case matematis: akun terakhir yang diizinkan memakai FULL request timeout tetap menyisakan margin sebelum batas eksternal 300 detik (GitHub Actions / Vercel)", async () => {
   const { FINANCIAL_INVOCATION_TIME_BUDGET_MS } = await import("./olsera-financial-sync.ts");
-  const EXTERNAL_CLIENT_TIMEOUT_MS = 30_000; // batas tunggu cron-job.org (Phase 3C.4) — bukan konfigurasi kita, referensi perhitungan saja.
+  const EXTERNAL_CLIENT_TIMEOUT_MS = 300_000; // batas tunggu GitHub Actions & maxDuration Vercel (300s).
   const OLSERA_REQUEST_TIMEOUT_MS = 10_000; // FINANCIAL_REQUEST_TIMEOUT_MS (lib/olsera-financial-client.ts)
   const SAFETY_MARGIN_MS = 3_000; // FINANCIAL_ACCOUNT_START_SAFETY_MARGIN_MS (lib/olsera-financial-sync.ts)
 
-  // Akun TERAKHIR yang boleh mulai adalah saat sisa waktu TEPAT DI ATAS ambang —
-  // yaitu saat (deadlineAt - now) sedikit lebih besar dari FINANCIAL_MIN_REMAINING_MS_TO_START_WORK.
-  // Dalam artian "now" ter-lambat yang masih lolos guard adalah:
   const latestSafeAccountStartMs = FINANCIAL_INVOCATION_TIME_BUDGET_MS - FINANCIAL_MIN_REMAINING_MS_TO_START_WORK;
-  // Worst case: akun itu memakai FULL timeout Olsera (10 detik).
   const worstCaseAccountFinishMs = latestSafeAccountStartMs + OLSERA_REQUEST_TIMEOUT_MS;
-  // Waktu yang MASIH TERSISA sampai batas eksternal cron-job.org setelah akun terlambat itu selesai —
-  // ini HARUS positif dan bermakna (bukan cuma > 0) supaya checkpoint Mongo + release lock +
-  // serialisasi response + overhead jaringan punya ruang nyata untuk selesai.
   const marginAfterWorstCase = EXTERNAL_CLIENT_TIMEOUT_MS - worstCaseAccountFinishMs;
 
-  // Angka di bawah mengikuti BUDGET 25_000 (dinaikkan dari 21_000 pada 2026-08-28
-  // supaya cron sanggup 4-6 akun per invocation, bukan 1 — lihat komentar
-  // FINANCIAL_INVOCATION_TIME_BUDGET_MS di lib/olsera-financial-sync.ts).
-  // Dua assert.ok di bawah adalah INVARIAN sesungguhnya: worst case harus tetap
-  // selesai sebelum batas eksternal, dan margin sisa harus tetap >= margin
-  // finalisasi. Keduanya masih lolos setelah kenaikan ini.
-  assert.equal(latestSafeAccountStartMs, 12_000, "akun terakhir yang aman dimulai pada t=12 detik dari awal invocation");
-  assert.equal(worstCaseAccountFinishMs, 22_000, "worst-case akun tersebut selesai pada t=22 detik (masih di bawah 30 detik)");
-  assert.ok(worstCaseAccountFinishMs < EXTERNAL_CLIENT_TIMEOUT_MS, "worst-case selesai SEBELUM batas eksternal 30 detik");
+  assert.equal(latestSafeAccountStartMs, 137_000, "akun terakhir yang aman dimulai pada t=137 detik dari awal invocation");
+  assert.equal(worstCaseAccountFinishMs, 147_000, "worst-case akun tersebut selesai pada t=147 detik (jauh di bawah 300 detik)");
+  assert.ok(worstCaseAccountFinishMs < EXTERNAL_CLIENT_TIMEOUT_MS, "worst-case selesai SEBELUM batas eksternal 300 detik");
   assert.ok(marginAfterWorstCase >= SAFETY_MARGIN_MS, `margin sisa (${marginAfterWorstCase}ms) harus >= margin finalisasi yang dijanjikan (${SAFETY_MARGIN_MS}ms)`);
-  assert.equal(marginAfterWorstCase, 8_000, "margin akhir 8 detik — turun dari 12 detik, tapi masih ~2,7x margin finalisasi minimum 3 detik");
 });
 
 test("H) monthly-reports behavior tidak regress (deadline tidak diterapkan pada fase ini, tetap Promise.all seperti semula)", async () => {

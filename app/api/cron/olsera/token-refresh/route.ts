@@ -103,7 +103,13 @@ export async function GET(request: Request) {
         degradedModules.push(`${mod.label} (${mod.issue ?? "bermasalah"})`);
       } else if (mod.lastSuccessfulSyncAt) {
         const limitHours = mod.module === "olsera-financial" ? FINANCIAL_STALE_HOURS : DAILY_STALE_HOURS;
-        const ageHours = (now.getTime() - new Date(mod.lastSuccessfulSyncAt).getTime()) / 3_600_000;
+        // Untuk Olsera Financial yang sedang aktif berjalan bertahap (status TERHUBUNG, tanpa error),
+        // gunakan timestamp aktivitas terbaru (lastAttemptAt) agar tidak memunculkan stale palsu.
+        const freshAnchor =
+          mod.module === "olsera-financial" && mod.status === "TERHUBUNG" && !mod.lastError && mod.lastAttemptAt
+            ? new Date(Math.max(new Date(mod.lastSuccessfulSyncAt).getTime(), new Date(mod.lastAttemptAt).getTime()))
+            : new Date(mod.lastSuccessfulSyncAt);
+        const ageHours = (now.getTime() - freshAnchor.getTime()) / 3_600_000;
         if (ageHours > limitHours) {
           staleModules.push(`${mod.label} (sukses terakhir ${Math.floor(ageHours)} jam lalu)`);
         }

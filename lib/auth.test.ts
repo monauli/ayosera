@@ -39,16 +39,20 @@ test("email di allowlist jadi supervisor bila role DB admin/supervisor", () => {
     assert.equal(resolveAppRole(email, "supervisor"), "supervisor");
     assert.equal(resolveAppRole(email, "admin"), "supervisor");
   }
-  assert.equal(SUPERVISOR_EMAILS.size, 7);
-  for (const email of ["timunemas@ayo.local", "manageramp@gmail.com", "direksi@gmail.com", "admampbatam222@gmail.com", "admin@ayo.local", "ariamp@gmail.com", "syela@ayo.com"]) {
+  assert.equal(SUPERVISOR_EMAILS.size, 4);
+  for (const email of ["timunemas@ayo.local", "manageramp@gmail.com", "admampbatam222@gmail.com", "admin@ayo.local"]) {
     assert.ok(SUPERVISOR_EMAILS.has(email), `${email} hilang dari allowlist`);
+  }
+  for (const deactivated of ["ariamp@gmail.com", "syela@ayo.com", "direksi@gmail.com"]) {
+    assert.equal(SUPERVISOR_EMAILS.has(deactivated), false, `${deactivated} harus sudah dicabut dari allowlist`);
+    assert.equal(resolveAppRole(deactivated, "supervisor"), "user");
   }
 });
 
 test("resolveAppRole: syarat AND — ada di allowlist saja TIDAK cukup", () => {
-  assert.equal(resolveAppRole("direksi@gmail.com", "user"), "user");
-  assert.equal(resolveAppRole("direksi@gmail.com", undefined), "user");
-  assert.equal(resolveAppRole("direksi@gmail.com", null), "user");
+  assert.equal(resolveAppRole("manageramp@gmail.com", "user"), "user");
+  assert.equal(resolveAppRole("manageramp@gmail.com", undefined), "user");
+  assert.equal(resolveAppRole("manageramp@gmail.com", null), "user");
 });
 
 test("resolveAppRole: role DB supervisor saja TIDAK cukup kalau email di luar allowlist", () => {
@@ -57,8 +61,8 @@ test("resolveAppRole: role DB supervisor saja TIDAK cukup kalau email di luar al
 });
 
 test("resolveAppRole: email dinormalisasi (case + spasi), tidak bisa ditembus lewat casing", () => {
-  assert.equal(resolveAppRole("  Direksi@Gmail.COM ", "supervisor"), "supervisor");
-  assert.equal(resolveAppRole("direksi@gmail.com.evil.test", "supervisor"), "user");
+  assert.equal(resolveAppRole("  ManagerAmp@Gmail.COM ", "supervisor"), "supervisor");
+  assert.equal(resolveAppRole("manageramp@gmail.com.evil.test", "supervisor"), "user");
 });
 
 test("akun bootstrap seed tetap satu dan ada di dalam allowlist", () => {

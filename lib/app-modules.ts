@@ -17,11 +17,8 @@ export type AppRole = "supervisor" | "user";
 export const SUPERVISOR_EMAILS: ReadonlySet<string> = new Set([
   "timunemas@ayo.local",
   "manageramp@gmail.com",
-  "direksi@gmail.com",
   "admampbatam222@gmail.com",
   "admin@ayo.local",
-  "ariamp@gmail.com",
-  "syela@ayo.com",
 ]);
 
 /**
