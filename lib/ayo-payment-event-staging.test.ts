@@ -82,7 +82,7 @@ test("dashboard memakai staging aktif hanya untuk metrik, bukan mengganti widget
   assert.match(source, /readActiveStagedPaymentEvents/);
   assert.match(source, /isPaymentEventsReadEnabled\(\) && canUsePaymentEvents/);
   assert.doesNotMatch(source, /ayoPaymentEvents|ayoPaymentPeriods|readValidatedPaymentEvents/);
-  assert.match(source, /const analyzedFiltered = filteredBookings\.map\(analyzeBooking\)/);
+  assert.match(source, /const analyzedFiltered = filteredBookingsWithPayments\.map\(analyzeBooking\)/);
   assert.match(source, /const paymentMetrics = buildDashboardPaymentMetrics/);
   assert.doesNotMatch(source, /paymentEventAsBooking/);
   assert.match(source, /totalTransactions: paymentMetrics\.totalTransactions/);
@@ -93,7 +93,7 @@ test("dashboard memakai staging aktif hanya untuk metrik, bukan mengganti widget
 test("flag dashboard fail-safe: pointer aktif tidak dibaca tanpa opt-in; opt-in hanya untuk metrik", async () => {
   const source = await readFile(new URL("../app/api/dashboard/route.ts", import.meta.url), "utf8");
   assert.match(source, /const validatedPaymentEvents = isPaymentEventsReadEnabled\(\) && canUsePaymentEvents/);
-  assert.match(source, /const analyzedFiltered = filteredBookings\.map\(analyzeBooking\)/);
+  assert.match(source, /const analyzedFiltered = filteredBookingsWithPayments\.map\(analyzeBooking\)/);
   assert.match(source, /bookingTotal: paymentMetrics\.bookingTotal/);
   assert.match(source, /paymentEvents: validatedPaymentEvents\?\.events \?\? null/);
 });
