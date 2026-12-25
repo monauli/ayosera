@@ -21,6 +21,14 @@ on:
     - cron: "0 0 * * *"
     # 00:05 WIB (17:05 UTC) tiap hari: sync inventori Olsera + pre-warm snapshot bulanan (timeout 5 menit)
     - cron: "5 17 * * *"
+    # 00:35, 06:35, 12:35, 18:35 WIB (tiap 6 jam): sync transaksi & payment events AYO + rotasi backlog/upcoming
+    - cron: "35 17,23,5,11 * * *"
+    # 00:20, 08:20, 16:20 WIB (tiap 8 jam): sync penjualan Olsera + rotating backlog audit
+    - cron: "20 17,1,9 * * *"
+    # 00:10, 06:10, 12:10, 18:10 WIB (tiap 6 jam): sync laporan keuangan Olsera
+    - cron: "10 17,23,5,11 * * *"
+    # 06:45, 14:45, 22:45 WIB (tiap 8 jam): cek ulang perubahan akun pendapatan Olsera
+    - cron: "45 23,7,15 * * *"
     # Minggu 02:00 WIB (Sabtu 19:00 UTC): audit integritas data mingguan
     - cron: "0 19 * * 6"
 
@@ -64,6 +72,10 @@ jobs:
             case "${{ github.event.schedule }}" in
               "0 0 * * *") METHOD="GET"; TARGET="/api/cron/olsera/token-refresh" ;;
               "5 17 * * *") METHOD="POST"; TARGET="/api/cron/olsera/inventory" ;;
+              "35 17,23,5,11 * * *") METHOD="GET"; TARGET="/api/cron/sync" ;;
+              "20 17,1,9 * * *") METHOD="POST"; TARGET="/api/cron/olsera/sales" ;;
+              "10 17,23,5,11 * * *") METHOD="POST"; TARGET="/api/cron/olsera/financial" ;;
+              "45 23,7,15 * * *") METHOD="POST"; TARGET="/api/cron/olsera/financial/revenue-recheck" ;;
               "0 19 * * 6") METHOD="POST"; TARGET="/api/cron/integration-audit" ;;
             esac
           fi
